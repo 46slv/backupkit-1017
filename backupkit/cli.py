@@ -210,11 +210,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--dry-run", action="store_true", help="コマンド表示のみ。書込みなし")
     p_run.add_argument("--yes", action="store_true", help="実コピーの確認をスキップ")
 
-    p_ui = sub.add_parser("ui", help="モダンなローカル Web UI を起動")
+    p_ui = sub.add_parser("ui", help="ローカル デスクトップ UI（Tkinter）を起動")
     p_ui.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
-    p_ui.add_argument("--host", default=None, help="127.0.0.1 / localhost / ::1 のみ")
-    p_ui.add_argument("--port", type=int, default=None, help="ポート（既定 8765）")
-    p_ui.add_argument("--no-browser", action="store_true", help="ブラウザを自動で開かない")
+
+    p_webui = sub.add_parser("webui", help="従来のローカル Web UI（127.0.0.1 のみ）を起動")
+    p_webui.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
+    p_webui.add_argument("--host", default=None, help="127.0.0.1 / localhost / ::1 のみ")
+    p_webui.add_argument("--port", type=int, default=None, help="ポート（既定 8765）")
+    p_webui.add_argument("--no-browser", action="store_true", help="ブラウザを自動で開かない")
 
     return parser
 
@@ -276,6 +279,11 @@ def main(argv: list[str] | None = None) -> int:
             return int(result.get("exit_code", EXIT_ERROR))
 
         if args.command == "ui":
+            from .desktop_ui import launch
+
+            return launch(config)
+
+        if args.command == "webui":
             from .ui import serve
 
             serve(
