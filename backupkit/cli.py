@@ -15,6 +15,13 @@ from typing import Any
 
 from . import IDENTITY, __version__
 from .config import Config, ConfigError, load_config
+from .dedup import (
+    DEFAULT_SAMPLE_BYTES,
+    KIND_JA,
+    STATUS_JA,
+    DedupError,
+    ScanOptions,
+)
 from .fingerprint import FingerprintError
 from .manifest import ManifestError
 from .planner import BackupError
@@ -150,6 +157,62 @@ def _quote(value: str) -> str:
     return f'"{value}"' if " " in value else value
 
 
+def _print_dedup(data: dict[str, Any]) -> None:
+    summary = data.get("summary") or {}
+    hash_info = data.get("hash") or {}
+    print(
+        f"backupkit {__version__} / {IDENTITY} - 重複検出（dry-run のみ / 削除は未実装）"
+    )
+    print(f"対象: {', '.join(data.get('roots') or [])}")
+    print(
+        f"走査: files={summary.get('files_seen', 0):,} / "
+        f"同名同サイズ組={summary.get('groups_metadata', 0):,} / "
+        f"解析={summary.get('groups', 0):,}"
+    )
+    print(
+        f"照合: {hash_info.get('algorithm')} / フル={hash_info.get('full_hash')} / "
+        f"hash files={summary.get('hashed_files', 0):,} "
+        f"({_size(summary.get('hashed_bytes'))})"
+    )
+    print(
+        f"削除候補: {summary.get('candidate_files', 0):,} ファイル / "
+        f"{_size(summary.get('candidate_bytes'))} を余分に保持"
+    )
+    if summary.get("review_required_groups"):
+        print(f"要確認グループ: {summary['review_required_groups']:,}（末尾ゼロ埋め等）")
+    if summary.get("groups_truncated"):
+        print("注意: max_groups により一部のみ解析しました。")
+    print("")
+    for group in (data.get("groups") or [])[:40]:
+        kind = KIND_JA.get(group.get("kind"), group.get("kind"))
+        status = STATUS_JA.get(group.get("status"), group.get("status"))
+        flag = " / 要確認" if group.get("review_required") else ""
+        print(
+            f"[{group['id']}] {group['name']}  {_size(group['size'])} × "
+            f"{group['copies']}  {kind} / {status}{flag}  "
+            f"余分 {_size(group['reclaim_bytes'])}"
+        )
+        keeper = group.get("keeper")
+        if keeper:
+            print(f"    保持: {keeper['path']}")
+        for candidate in (group.get("candidates") or [])[:8]:
+            risk = ",".join(candidate.get("risk") or [])
+            suffix = f" [{risk}]" if risk else ""
+            print(f"    候補: {candidate['path']}{suffix}")
+        hidden = len(group.get("candidates") or []) - 8
+        if hidden > 0:
+            print(f"    ... 他 {hidden:,} 件（--json で全件）")
+    remaining = len(data.get("groups") or []) - 40
+    if remaining > 0:
+        print(f"... 他 {remaining:,} グループ（--json で全件）")
+    print("")
+    for warning in data.get("warnings") or []:
+        print(f"注意: {warning}")
+    print("")
+    print("削除は実行していません（削除機能は未実装。設計は docs/dedup-safety.md）。")
+    print("終了コード: 2（削除候補あり）/ 0（候補なし）")
+
+
 def _handle_error(args: argparse.Namespace, message: str) -> int:
     if getattr(args, "json", False):
         _emit_json({"ok": False, "command": getattr(args, "command", None), "error": message})
@@ -171,9 +234,13 @@ def _confirmation(args: argparse.Namespace, destination: str) -> bool:
 def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "終了コード:\n"
-        "  0 = 既に済み / 成功\n"
+        "  0 = 既に済み / 成功 / 重複候補なし\n"
         "  2 = 未バックアップ / 差分あり（plan と --dry-run の正常な作業あり）\n"
+        "      重複検出（dedup scan --dry-run）で削除候補あり\n"
         "  1 = エラー\n\n"
+        "削除について:\n"
+        "  backupkit は削除・移動・リネームを実行しません。dedup は検出のみで、\n"
+        "  削除機能は未実装です（設計: docs/dedup-safety.md）。\n\n"
         "設定の探索順:\n"
         "  --config PATH > BACKUPKIT_CONFIG > %APPDATA%\\backupkit\\config.json\n"
         "  > ツール同梱の config.json（読むだけで自動作成はしません）\n"
@@ -212,6 +279,77 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ui = sub.add_parser("ui", help="ローカル デスクトップ UI（Tkinter）を起動")
     p_ui.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
+
+    p_dedup = sub.add_parser(
+        "dedup",
+        help="重複検出（同名+同サイズ → フルハッシュ → 削除候補。削除は未実装）",
+        description=(
+            "重複ファイルの検出のみを行います。削除・移動・リネームは実装していません。\n"
+            "scan は --dry-run が必須で、対象フォルダを読み取り専用で開きます。\n"
+            "C: と S: は常に対象外です。"
+        ),
+    )
+    dedup_sub = p_dedup.add_subparsers(dest="dedup_mode", required=True)
+    p_dedup_scan = dedup_sub.add_parser(
+        "scan",
+        help="同名+同サイズで束ね、SHA-256 で照合し、1 本残しの候補を表示",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "終了コード:\n"
+            "  0 = 削除候補なし\n"
+            "  2 = 削除候補あり（dry-run の正常系。削除は実行しません）\n"
+            "  1 = エラー\n"
+        ),
+    )
+    p_dedup_scan.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
+    p_dedup_scan.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+    p_dedup_scan.add_argument(
+        "--root",
+        metavar="PATH",
+        action="append",
+        required=True,
+        help="走査対象フォルダ（複数可。C:/S: は拒否）",
+    )
+    p_dedup_scan.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="必須。検出のみ行い、対象へは書き込まない",
+    )
+    p_dedup_scan.add_argument(
+        "--min-size", type=int, default=0, metavar="BYTES", help="対象にする最小サイズ（既定 0）"
+    )
+    p_dedup_scan.add_argument(
+        "--include-zero", action="store_true", help="0 バイトファイルも対象にする（既定は除外）"
+    )
+    p_dedup_scan.add_argument(
+        "--exclude-cache",
+        action="store_true",
+        help="Cache / Proxy / Gallery などのキャッシュ系フォルダを走査しない",
+    )
+    p_dedup_scan.add_argument(
+        "--no-full-hash",
+        action="store_true",
+        help="メタデータのみの下見（内容を読まない）。削除判断には使えません",
+    )
+    p_dedup_scan.add_argument(
+        "--algorithm",
+        choices=("sha256", "sha1", "md5", "blake2b"),
+        default="sha256",
+        help="ハッシュ方式（既定 sha256）",
+    )
+    p_dedup_scan.add_argument(
+        "--sample-bytes",
+        type=int,
+        default=None,
+        metavar="BYTES",
+        help="高速判定で各端から読むバイト数（既定 65536）",
+    )
+    p_dedup_scan.add_argument(
+        "--max-groups", type=int, default=None, metavar="N", help="解析するグループ数の上限"
+    )
+    p_dedup_scan.add_argument(
+        "--max-files", type=int, default=None, metavar="N", help="走査するファイル数の上限"
+    )
 
     p_webui = sub.add_parser("webui", help="従来のローカル Web UI（127.0.0.1 のみ）を起動")
     p_webui.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
@@ -278,6 +416,34 @@ def main(argv: list[str] | None = None) -> int:
                 _print_run(result, args.dry_run)
             return int(result.get("exit_code", EXIT_ERROR))
 
+        if args.command == "dedup":
+            if args.dedup_mode != "scan":
+                parser.error(f"unknown dedup mode: {args.dedup_mode}")
+            if not args.dry_run:
+                raise DedupError(
+                    "削除の実行は実装していません。`dedup scan --dry-run` で検出のみ行ってください。"
+                )
+            options = ScanOptions(
+                min_size=args.min_size,
+                include_zero=args.include_zero,
+                exclude_cache=args.exclude_cache,
+                full_hash=not args.no_full_hash,
+                algorithm=args.algorithm,
+                sample_bytes=(
+                    args.sample_bytes
+                    if args.sample_bytes is not None
+                    else DEFAULT_SAMPLE_BYTES
+                ),
+                max_groups=args.max_groups,
+                max_files=args.max_files,
+            )
+            data = service.dedup_scan(config, args.root, options=options)
+            if args.json:
+                _emit_json(data)
+            else:
+                _print_dedup(data)
+            return EXIT_DIFF if data["summary"]["candidate_files"] else EXIT_OK
+
         if args.command == "ui":
             from .desktop_ui import launch
 
@@ -299,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n中断しました。", file=sys.stderr)
         return 130
-    except (ConfigError, BackupError, FingerprintError, ManifestError) as exc:
+    except (ConfigError, BackupError, FingerprintError, ManifestError, DedupError) as exc:
         return _handle_error(args, str(exc))
     except Exception as exc:  # noqa: BLE001 - last-resort CLI guard
         return _handle_error(args, f"予期しないエラー: {exc}")

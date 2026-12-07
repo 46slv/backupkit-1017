@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "backupkit"
-version = "1.0.0"
+version = "1.1.0"
 description = "Camera backup toolkit with volume fingerprints and resumable manifests (1017)"
 readme = "README.md"
 requires-python = ">=3.10"

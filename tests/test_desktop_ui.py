@@ -7,12 +7,18 @@ exercised, so they run in headless test environments too.
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 
 try:  # tkinter is a stdlib module on Windows/macOS, but absent in some Linux builds
     import tkinter  # noqa: F401
 
     from backupkit.desktop_ui import (
         REASON_JA,
+        BackupkitApp,
+        dedup_group_columns,
+        dedup_member_columns,
+        dedup_scope_text,
+        dedup_summary_text,
         fmt_bytes,
         fmt_count,
         fmt_date,
@@ -147,3 +153,78 @@ class ViewModelTests(unittest.TestCase):
             quote_command(["robocopy", "I:\\", "J:\\backup kit\\files"]),
             'robocopy I:\\ "J:\\backup kit\\files"',
         )
+
+
+@unittest.skipUnless(TK_AVAILABLE, "tkinter が利用できない環境ではスキップ")
+class DedupViewTests(unittest.TestCase):
+    def test_group_columns(self) -> None:
+        group = {
+            "id": "dup-000001",
+            "kind": "cache",
+            "name": "0000000000.dvcc",
+            "size": 1536,
+            "copies": 3,
+            "reclaim_bytes": 3072,
+            "status": "verified",
+            "review_required": True,
+        }
+        self.assertEqual(
+            dedup_group_columns(group),
+            ("dup-000001", "キャッシュ", "0000000000.dvcc", "1.5 KB", "3", "3.0 KB", "内容一致・要確認"),
+        )
+        group.update(kind="unknown-kind", status="weird", review_required=False)
+        self.assertEqual(dedup_group_columns(group)[1], "unknown-kind")
+        self.assertEqual(dedup_group_columns(group)[6], "未照合")
+
+    def test_member_columns(self) -> None:
+        member = {
+            "path": "J:\\wtskrp\\A222.braw",
+            "size": 2048,
+            "role": "candidate",
+            "risk": ["zero_filled_tail"],
+            "hash": "sha256:ab",
+        }
+        self.assertEqual(
+            dedup_member_columns(member),
+            ("削除候補", "J:\\wtskrp\\A222.braw", "2.0 KB", "末尾ゼロ埋め", "sha256:ab"),
+        )
+        keeper = {"path": "J:\\a.bin", "role": "keeper", "risk": [], "hash": None}
+        self.assertEqual(dedup_member_columns(keeper)[0], "保持")
+        self.assertEqual(dedup_member_columns(keeper)[3], "—")
+        self.assertEqual(dedup_member_columns(keeper)[4], "—")
+
+    def test_summary_and_scope_text(self) -> None:
+        empty = dedup_summary_text(None)
+        self.assertIn("未実行", empty)
+        self.assertIn("削除は行いません", empty)
+        payload = {
+            "summary": {
+                "groups": 2,
+                "candidate_files": 3,
+                "candidate_bytes": 1536,
+                "hashed_files": 7,
+                "hashed_bytes": 4096,
+                "review_required_groups": 1,
+            }
+        }
+        text = dedup_summary_text(payload)
+        self.assertIn("グループ 2", text)
+        self.assertIn("削除候補 3 ファイル", text)
+        self.assertIn("1.5 KB", text)
+        self.assertIn("要確認 1 グループ", text)
+        self.assertEqual(dedup_scope_text(None), "対象: ドライブ未選択")
+        self.assertEqual(dedup_scope_text(["I:\\DCIM"]), "対象: I:\\DCIM")
+
+    def test_dedup_ui_has_no_delete_affordance(self) -> None:
+        names = [
+            name
+            for name in dir(BackupkitApp)
+            if "delete" in name.lower() or "remove" in name.lower() or "purge" in name.lower()
+        ]
+        self.assertEqual(names, [])
+        import backupkit.desktop_ui as desktop_ui
+
+        source = Path(desktop_ui.__file__).read_text(encoding="utf-8")
+        self.assertIn("重複を検出（表示のみ）", source)
+        self.assertIn("削除は未実装です", source)
+        self.assertNotRegex(source, r"Button\([^)]*削除")

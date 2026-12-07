@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .config import Config
+from . import dedup
 from .drives import detect_camera, enumerate_volumes
 from .fingerprint import compute_fingerprint
 from .manifest import backup_dir, judge_status, utc_now
@@ -166,3 +167,21 @@ def run(
     if "plan" not in result:
         result["plan"] = plan.to_dict(config)
     return result
+
+
+def dedup_scan(
+    config: Config,
+    roots: Iterable[str],
+    options: dedup.ScanOptions | None = None,
+    progress: dedup.Progress | None = None,
+) -> dict[str, Any]:
+    """Read-only duplicate detection shared by the CLI and the desktop UI.
+
+    There is no execution counterpart on purpose: backupkit does not delete.
+    """
+    return dedup.plan_dedup(
+        roots,
+        options,
+        excluded_drives=config.excluded_drives,
+        progress=progress,
+    )

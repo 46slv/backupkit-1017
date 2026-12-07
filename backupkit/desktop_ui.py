@@ -21,7 +21,7 @@ from tkinter import messagebox, ttk
 from typing import Any, Callable
 
 from . import IDENTITY, __version__
-from . import service
+from . import dedup, service
 from .config import Config
 from .planner import BackupError
 
@@ -178,6 +178,73 @@ def plan_summary(plan: dict[str, Any] | None) -> dict[str, str]:
     }
 
 
+DEDUP_KIND_JA = dedup.KIND_JA
+DEDUP_STATUS_JA = dedup.STATUS_JA
+DEDUP_ROLE_JA = dedup.ROLE_JA
+DEDUP_RISK_JA = dedup.RISK_JA
+DEDUP_UI_MAX_GROUPS = 200
+
+DEDUP_STATUS_TAGS = {
+    "verified": "verified",
+    "split": "split",
+    "mismatch": "mismatch",
+    "unverified": "unverified",
+}
+
+
+def dedup_group_columns(group: dict[str, Any]) -> tuple[str, str, str, str, str, str, str]:
+    """Group row: ID / 区分 / 名前 / 1個のサイズ / コピー / 余分 / 判定."""
+    status = DEDUP_STATUS_JA.get(str(group.get("status") or ""), "未照合")
+    if group.get("review_required"):
+        status += "・要確認"
+    return (
+        str(group.get("id") or ""),
+        DEDUP_KIND_JA.get(str(group.get("kind") or ""), str(group.get("kind") or "")),
+        str(group.get("name") or ""),
+        fmt_bytes(group.get("size")),
+        fmt_count(group.get("copies")),
+        fmt_bytes(group.get("reclaim_bytes")),
+        status,
+    )
+
+
+def dedup_member_columns(member: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    """Member row: 役割 / パス / サイズ / リスク / ハッシュ."""
+    role = DEDUP_ROLE_JA.get(str(member.get("role") or ""), "別内容")
+    risk = " / ".join(
+        DEDUP_RISK_JA.get(str(code), str(code)) for code in (member.get("risk") or [])
+    )
+    return (
+        role,
+        str(member.get("path") or ""),
+        fmt_bytes(member.get("size")),
+        risk or "—",
+        str(member.get("hash") or "—"),
+    )
+
+
+def dedup_summary_text(payload: dict[str, Any] | None) -> str:
+    """One-line summary; empty state makes the no-deletion rule explicit."""
+    if not payload:
+        return "未実行。対象は選択中のドライブ（チェック中のフォルダ）。削除は行いません。"
+    summary = payload.get("summary") or {}
+    return (
+        f"グループ {fmt_count(summary.get('groups'))} / "
+        f"削除候補 {fmt_count(summary.get('candidate_files'))} ファイル / "
+        f"余分 {fmt_bytes(summary.get('candidate_bytes'))} / "
+        f"フルハッシュ {fmt_count(summary.get('hashed_files'))} 件 "
+        f"{fmt_bytes(summary.get('hashed_bytes'))} / "
+        f"要確認 {fmt_count(summary.get('review_required_groups'))} グループ"
+    )
+
+
+def dedup_scope_text(roots: list[str] | tuple[str, ...] | None) -> str:
+    items = [str(item) for item in (roots or []) if str(item).strip()]
+    if not items:
+        return "対象: ドライブ未選択"
+    return "対象: " + " / ".join(items)
+
+
 def enable_dpi_awareness() -> None:
     """Ask Windows for crisp text on scaled displays (no-op elsewhere)."""
     try:
@@ -201,6 +268,7 @@ class BackupkitApp:
         self.folders: list[str] = []
         self.folder_vars: dict[str, tk.BooleanVar] = {}
         self.plan: dict[str, Any] | None = None
+        self.dedup: dict[str, Any] | None = None
         self.busy = False
         self._queue: queue.Queue[tuple[str, str, str, Any]] = queue.Queue()
         self._confirm_answer = False
@@ -284,6 +352,11 @@ class BackupkitApp:
             label="バックアップ実行", accelerator="Ctrl+Enter", command=self.open_confirm
         )
         action_menu.add_separator()
+        action_menu.add_command(
+            label="重複を検出（表示のみ）",
+            accelerator="Ctrl+Shift+D",
+            command=self.dedup_scan,
+        )
         action_menu.add_command(label="保存先を既定に戻す", command=self.use_default_destination)
         menubar.add_cascade(label="操作", menu=action_menu)
 
@@ -514,11 +587,14 @@ class BackupkitApp:
         self.notebook.grid(row=0, column=0, sticky="nsew")
 
         plan_tab = ttk.Frame(self.notebook, padding=(self._px(1), self._px(1)))
+        dedup_tab = ttk.Frame(self.notebook, padding=(self._px(1), self._px(1)))
         activity_tab = ttk.Frame(self.notebook, padding=(self._px(1), self._px(1)))
         self.notebook.add(plan_tab, text="差分プラン")
+        self.notebook.add(dedup_tab, text="重複検出")
         self.notebook.add(activity_tab, text="アクティビティ")
 
         self._build_plan_tab(plan_tab)
+        self._build_dedup_tab(dedup_tab)
         self._build_activity_tab(activity_tab)
         self.notebook.select(activity_tab)
 
@@ -575,6 +651,122 @@ class BackupkitApp:
         )
         self.commands_text.grid(row=3, column=0, sticky="ew", pady=(self._px(0.5), 0))
         self.commands_text.grid_remove()
+
+    def _build_dedup_tab(self, parent: ttk.Frame) -> None:
+        """Detection results only. There is deliberately no delete control."""
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(3, weight=1)
+
+        head = ttk.Frame(parent)
+        head.grid(row=0, column=0, sticky="ew")
+        head.columnconfigure(0, weight=1)
+        self.dedup_btn = ttk.Button(
+            head, text="重複を検出（表示のみ）", command=self.dedup_scan
+        )
+        self.dedup_btn.grid(row=0, column=0, sticky="w")
+        self.dedup_note = ttk.Label(
+            head,
+            text="削除は未実装です。このタブは一覧表示だけを行い、ファイルを変更しません。",
+            style="Muted.TLabel",
+            wraplength=self._px(70),
+            justify="left",
+        )
+        self.dedup_note.grid(row=0, column=1, sticky="e")
+
+        self.dedup_scope = ttk.Label(
+            parent,
+            text=dedup_scope_text(None),
+            style="Muted.TLabel",
+            wraplength=self._px(70),
+            justify="left",
+        )
+        self.dedup_scope.grid(row=1, column=0, sticky="w", pady=(self._px(0.5), 0))
+
+        self.dedup_summary = ttk.Label(
+            parent,
+            text=dedup_summary_text(None),
+            wraplength=self._px(72),
+            justify="left",
+        )
+        self.dedup_summary.grid(row=2, column=0, sticky="w", pady=(self._px(0.5), self._px(0.5)))
+
+        panes = ttk.PanedWindow(parent, orient="vertical")
+        panes.grid(row=3, column=0, sticky="nsew")
+
+        groups_wrap = ttk.Frame(panes)
+        members_wrap = ttk.Frame(panes)
+        panes.add(groups_wrap, weight=3)
+        panes.add(members_wrap, weight=2)
+        for wrap in (groups_wrap, members_wrap):
+            wrap.columnconfigure(0, weight=1)
+            wrap.rowconfigure(0, weight=1)
+        self.dedup_panes = panes
+
+        group_columns = ("id", "kind", "name", "size", "copies", "reclaim", "status")
+        self.dedup_tree = ttk.Treeview(
+            groups_wrap, columns=group_columns, show="headings", selectmode="browse"
+        )
+        for name, (title, width, anchor) in {
+            "id": ("ID", 9, "w"),
+            "kind": ("区分", 10, "w"),
+            "name": ("名前", 24, "w"),
+            "size": ("1個のサイズ", 9, "e"),
+            "copies": ("コピー", 6, "e"),
+            "reclaim": ("余分", 9, "e"),
+            "status": ("判定", 11, "w"),
+        }.items():
+            self.dedup_tree.heading(name, text=title)
+            self.dedup_tree.column(
+                name,
+                width=self._jpw(width),
+                minwidth=self._jpw(5),
+                stretch=name == "name",
+                anchor=anchor,
+            )
+        self.dedup_tree.tag_configure("verified", foreground="#1a7f37")
+        self.dedup_tree.tag_configure("split", foreground="#9a6700")
+        self.dedup_tree.tag_configure("mismatch", foreground="#57606a")
+        self.dedup_tree.tag_configure("unverified", foreground="#57606a")
+        self.dedup_tree.tag_configure("review", foreground="#b42318")
+        self.dedup_tree.grid(row=0, column=0, sticky="nsew")
+        self.dedup_tree.bind("<<TreeviewSelect>>", self._on_dedup_group_select)
+        vbar = ttk.Scrollbar(groups_wrap, orient="vertical", command=self.dedup_tree.yview)
+        self.dedup_tree.configure(yscrollcommand=vbar.set)
+        vbar.grid(row=0, column=1, sticky="ns")
+
+        member_columns = ("role", "path", "size", "risk", "hash")
+        self.dedup_member_tree = ttk.Treeview(
+            members_wrap, columns=member_columns, show="headings", selectmode="none"
+        )
+        for name, (title, width, anchor) in {
+            "role": ("役割", 8, "w"),
+            "path": ("パス", 46, "w"),
+            "size": ("サイズ", 9, "e"),
+            "risk": ("リスク", 12, "w"),
+            "hash": ("フルハッシュ", 22, "w"),
+        }.items():
+            self.dedup_member_tree.heading(name, text=title)
+            self.dedup_member_tree.column(
+                name,
+                width=self._jpw(width),
+                minwidth=self._jpw(6),
+                stretch=name == "path",
+                anchor=anchor,
+            )
+        self.dedup_member_tree.tag_configure("keeper", foreground="#1a7f37")
+        self.dedup_member_tree.tag_configure("candidate", foreground="#9a6700")
+        self.dedup_member_tree.tag_configure("distinct", foreground="#57606a")
+        self.dedup_member_tree.tag_configure("unverified", foreground="#57606a")
+        self.dedup_member_tree.grid(row=0, column=0, sticky="nsew")
+        mvbar = ttk.Scrollbar(members_wrap, orient="vertical", command=self.dedup_member_tree.yview)
+        self.dedup_member_tree.configure(yscrollcommand=mvbar.set)
+        mvbar.grid(row=0, column=1, sticky="ns")
+
+        self.dedup_warning = ttk.Label(
+            parent, text="", style="Muted.TLabel", wraplength=self._px(72), justify="left"
+        )
+        self.dedup_warning.grid(row=4, column=0, sticky="w", pady=(self._px(0.5), 0))
+        self.dedup_warning.grid_remove()
 
     def _build_activity_tab(self, parent: ttk.Frame) -> None:
         parent.columnconfigure(0, weight=1)
@@ -640,6 +832,7 @@ class BackupkitApp:
         self.root.bind("<F5>", lambda _event: self.scan())
         self.root.bind("<Control-p>", lambda _event: self.make_plan())
         self.root.bind("<Control-d>", lambda _event: self.dry_run())
+        self.root.bind("<Control-Shift-D>", lambda _event: self.dedup_scan())
         self.root.bind("<Control-Return>", lambda _event: self.open_confirm())
 
     # -- rendering ------------------------------------------------------
@@ -779,6 +972,79 @@ class BackupkitApp:
         self._set_commands("—")
         self.update_buttons()
 
+    # -- dedup tab (display only) ---------------------------------------
+
+    def render_dedup(self, payload: dict[str, Any]) -> None:
+        """Show detection results. No delete control is created on purpose."""
+        self.dedup = payload
+        self.dedup_summary.configure(text=dedup_summary_text(payload))
+        self.dedup_scope.configure(text=dedup_scope_text(payload.get("roots")))
+        self.dedup_tree.delete(*self.dedup_tree.get_children())
+        self.dedup_member_tree.delete(*self.dedup_member_tree.get_children())
+        groups = payload.get("groups") or []
+        for group in groups:
+            status = str(group.get("status") or "unverified")
+            tags: tuple[str, ...] = (DEDUP_STATUS_TAGS.get(status, "unverified"),)
+            if group.get("review_required"):
+                tags = (*tags, "review")
+            self.dedup_tree.insert(
+                "",
+                "end",
+                iid=str(group.get("id")),
+                values=dedup_group_columns(group),
+                tags=tags,
+            )
+        if not groups:
+            self.dedup_tree.insert(
+                "",
+                "end",
+                iid="none",
+                values=("—", "—", "重複グループはありません", "—", "—", "—", "—"),
+                tags=("mismatch",),
+            )
+        warnings = list(payload.get("warnings") or [])
+        if warnings:
+            self.dedup_warning.configure(
+                text="\n".join(str(item) for item in warnings), style="Danger.TLabel"
+            )
+            self.dedup_warning.grid()
+        else:
+            self.dedup_warning.grid_remove()
+        children = self.dedup_tree.get_children()
+        if children:
+            self.dedup_tree.selection_set(children[0])
+            self.dedup_tree.focus(children[0])
+            self._on_dedup_group_select(None)
+        self.update_buttons()
+        self.notebook.select(1)
+
+    def _on_dedup_group_select(self, _event: tk.Event | None) -> None:
+        selection = self.dedup_tree.selection()
+        self.dedup_member_tree.delete(*self.dedup_member_tree.get_children())
+        if not selection or not self.dedup:
+            return
+        group = next(
+            (
+                item
+                for item in (self.dedup.get("groups") or [])
+                if str(item.get("id")) == selection[0]
+            ),
+            None,
+        )
+        if group is None:
+            return
+        members = group.get("members") or []
+        for member in members:
+            role = str(member.get("role") or "distinct")
+            tag = role if role in ("keeper", "candidate", "distinct", "unverified") else "unverified"
+            self.dedup_member_tree.insert(
+                "", "end", values=dedup_member_columns(member), tags=(tag,)
+            )
+        if not members:
+            self.dedup_member_tree.insert(
+                "", "end", values=("—", "メンバー情報がありません", "—", "—", "—")
+            )
+
     def _set_commands(self, text: str) -> None:
         self.commands_text.configure(state="normal")
         self.commands_text.delete("1.0", "end")
@@ -824,6 +1090,7 @@ class BackupkitApp:
         for widget, allowed in (
             (self.plan_btn, has_source),
             (self.dry_btn, has_source),
+            (self.dedup_btn, bool(self.selected_letter)),
         ):
             widget.configure(state="normal" if idle and allowed else "disabled")
         can_run = idle and bool(self.plan) and (self.plan or {}).get("action") != "skip"
@@ -973,6 +1240,17 @@ class BackupkitApp:
             self.add_activity(
                 "ドライラン", f"{count} コマンド / 書込みなし（コピーしていません）", "info"
             )
+        elif kind == "dedup":
+            result = payload or {}
+            self.render_dedup(result)
+            summary = result.get("summary") or {}
+            self.add_activity(
+                "重複検出",
+                f"{fmt_count(summary.get('groups'))} グループ / "
+                f"削除候補 {fmt_count(summary.get('candidate_files'))} ファイル / "
+                f"余分 {fmt_bytes(summary.get('candidate_bytes'))}（表示のみ）",
+                "info",
+            )
         elif kind == "run":
             result = payload or {}
             if result.get("ok"):
@@ -1103,6 +1381,30 @@ class BackupkitApp:
                 dry_run=True,
                 confirm=False,
             ),
+        )
+
+    def dedup_scan(self) -> None:
+        """Detect duplicates for the checked source folders. Display only."""
+        if self.busy:
+            return
+        if not self.selected_letter:
+            messagebox.showwarning("重複検出", "先にボリュームを選択してください。", parent=self.root)
+            return
+        if not self.folders:
+            messagebox.showwarning(
+                "重複検出",
+                "「バックアップ対象」で対象フォルダにチェックを入れてください。\n"
+                "ドライブ全体を無条件に走査することはしません。",
+                parent=self.root,
+            )
+            return
+        roots = list(self.folders)
+        self.dedup_scope.configure(text=dedup_scope_text(roots))
+        options = dedup.ScanOptions(full_hash=True, max_groups=DEDUP_UI_MAX_GROUPS)
+        self._start_job(
+            "dedup",
+            "重複検出",
+            lambda: service.dedup_scan(self.config, roots, options=options),
         )
 
     def open_confirm(self) -> None:

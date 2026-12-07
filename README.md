@@ -9,9 +9,10 @@
 - コピー: Windows 標準の `robocopy /E /Z`（`shell=False`）
 - 既定の保存先: `J:\`（副: `E:\Ex-Cam`）
 - `C:` と `S:` は常に除外。削除・世代削除は行いません
+- 重複検出: `dedup scan`（同名+同サイズ → SHA-256 → 1 本残しの候補。**削除は未実装**）
 
 ```
-backupkit 1.0.0 / 1017
+backupkit 1.1.0 / 1017
 ```
 
 「1017」は OpenCode-Go / DeepSeek V4.1 Flash 1017 系列の作業識別子です。マニフェストと UI に記録されます。
@@ -80,6 +81,9 @@ python -m backupkit ui
 
 # 7) 従来の Web UI（任意。127.0.0.1 のみ）
 python -m backupkit webui
+
+# 8) 重複検出（読み取りのみ。削除は未実装なので --dry-run が必須）
+python -m backupkit dedup scan --root "J:\0802-0807" --dry-run --json
 ```
 
 `--source` でフォルダを明示できます。複数指定は同じドライブ内に限ります。
@@ -93,12 +97,13 @@ python -m backupkit run --dry-run --source "I:\DCIM" --source "I:\PRIVATE" --des
 
 | code | 意味 |
 | --- | --- |
-| `0` | 既に「済」 / 実行成功 |
-| `2` | 「未」または「部分（差分あり）」で、作業が必要（`plan` / `--dry-run` の正常系） |
+| `0` | 既に「済」 / 実行成功 / 重複の削除候補なし |
+| `2` | 「未」または「部分（差分あり）」で、作業が必要（`plan` / `--dry-run` の正常系）／`dedup scan` で削除候補あり |
 | `1` | 設定・パス・robocopy・権限などのエラー |
 
 `scan` は `--fingerprint` を付けた場合だけ、対象が「済」でなければ `2` を返します。
 付けない場合は一覧取得の成功として `0` です。
+`dedup scan` は削除候補が 1 件以上あれば `2`、無ければ `0` を返します（削除は行いません）。
 
 ---
 
@@ -274,6 +279,10 @@ python -m backupkit webui
 - `shell=False`。robocopy は argv 配列で起動
 - `robocopy /E /Z`。`/MIR`・`/PURGE`・`/MOV`・`/DEL` は設定でも禁止
 - backupkit 自身はファイル削除・世代削除・ごみ箱移動をしない
+- 重複検出（`dedup`）は読み取り専用。`--dry-run` 必須で、削除・移動・リネームの
+  実行経路を持たない（設計は `docs/dedup-safety.md`）
+- 重複判定に同名＋同サイズだけを使わない。フル SHA-256 一致だけを削除候補にする
+- 末尾ゼロ埋め（未完コピー）は削除候補にせず「要確認」として表示する
 - manifest / state は同一フォルダ内の一時ファイル + `os.replace` で原子的に更新
 - 実コピーは CLI では `--yes`、UI では確認チェックが必要
 - 実コピー前に容量不足の可能性を警告（差分コピーのためブロックはしない）
@@ -291,10 +300,16 @@ python -m unittest discover -s tests -v
 - `ManifestTests`: 未 → 部分 → 済、in_progress、指紋差分、ラベル sanitize
 - `EndToEndTests`: 合成カメラフォルダ → plan → dry-run（無変更）→ 実 robocopy →
   manifest 済 → 再 plan が skip
-- `FormatTests` / `ViewModelTests`（`tests/test_desktop_ui.py`）: デスクトップ UI の
-  表示フォーマット・文言・理由コード・行マッピング（画面なしで実行可）
+- `FormatTests` / `ViewModelTests` / `DedupViewTests`（`tests/test_desktop_ui.py`）:
+  デスクトップ UI の表示フォーマット・文言・理由コード・行マッピング・
+  重複検出タブの行変換（画面なしで実行可）
+- `GroupingAndKeeperTests` / `ScanFilterTests` / `HashingTests` / `CliTests` /
+  `NoDeletionPathTests`（`tests/test_dedup.py`）: 重複検出のグループ化・keeper 選定・
+  ゼロ埋め除外・フルハッシュ・CLI の `--dry-run --json`・削除経路が無いことの静的検査
 
 実コピーのテストは `backupkit\.tmp\` 配下だけで行い、`J:` / `E:` へはコピーしません。
+重複検出のテストは OS の TEMP 配下（`tempfile.mkdtemp()`）だけで行い、生成物は
+削除せず残します（dedup は自分のテストデータも消さない方針）。
 テスト後の生成物は削除せず残します（既定は無変更）。
 
 ---
@@ -303,9 +318,11 @@ python -m unittest discover -s tests -v
 
 - 自動起動・常駐・スケジューラ連携（デスクトップ UI は手動起動のまま）
 - デスクトップ UI のウィンドウ位置・サイズ・分割位置の保存（現在は起動ごとに既定配置）
-- ファイル内容のハッシュ検証（SHA-256 等）
+- **重複ファイルの自動削除（検出まで実装済み。削除は所有者承認待ちで未実装。設計は
+  `docs/dedup-safety.md`）**
+- 重複検出のハードリンク（同一ファイルの別パス）検出と候補除外
+- 重複検出の中断・再開（現在は毎回フル走査）
 - 世代保持・ローテーション・古いバックアップの削除
-- ファイル単位の重複排除（robocopy の差分コピーのみ）
 - クラウド / ネットワーク認証、NAS への転送最適化
 - 途中再開の robocopy ジョブ管理（`/Z` による再開は robocopy 任せ）
 - USB ブリッジが SCSI/SAS を報告する場合の USB 判定
@@ -322,13 +339,16 @@ backupkit/
 │  ├─ drives.py       ctypes によるボリューム列挙・BusType・カメラ判定
 │  ├─ fingerprint.py  指紋計算・キー
 │  ├─ manifest.py     manifest / state / 済・部分・未判定
+│  ├─ dedup.py        重複検出（同名+同サイズ → SHA-256 → 1 本残し。読み取り専用）
 │  ├─ planner.py      ソース解決・安全検査・plan・robocopy 実行
 │  ├─ service.py      CLI と UI の共通処理
 │  ├─ cli.py          backupctl
 │  ├─ desktop_ui.py   ローカル デスクトップ UI（tkinter/ttk、既定）
 │  ├─ ui.py           ローカル Web サーバー（webui）
 │  └─ web/            index.html / style.css / app.js
+├─ docs/dedup-safety.md  自動削除の安全設計（未実装・承認待ち）
 ├─ tests/test_core.py
+├─ tests/test_dedup.py
 ├─ tests/test_desktop_ui.py
 ├─ config.json
 ├─ backupctl.cmd
@@ -344,6 +364,116 @@ backupkit/
 旧ファイルは `D:\Documents\Python tools\auto File Back up\` にそのまま残しています。
 着手前に `D:\Documents\Python tools\_backup_20261207_092901\` へ退避コピーを作成し、
 4 ファイルの SHA-256 一致を確認済みです。backupkit はこの旧フォルダを変更しません。
+
+---
+
+## 14. 重複検出（dedup scan / 表示のみ）
+
+J:\ の重複調査（26,465 グループ / 62,101 ファイル / 余分 1.76 TiB）で分かった
+「同名＋同サイズは内容同一の保証にならない」という結果を受けた機能です。
+**検出だけを実装し、削除は実装していません。**
+
+### パイプライン
+
+1. **グループ化**: 同名（既定は大文字小文字を区別しない）＋同サイズで 2 件以上を束ねる
+2. **高速判定**: 各ファイルの先頭 64 KiB と末尾 64 KiB の SHA-256 を比較する。
+   サンプルが全員異なるグループは「内容一致の組が無い」と確定できるので打ち切る
+3. **フル照合**: サンプルが衝突した組だけ、SHA-256 で全ファイルを照合する
+4. **1 本残し**: フルハッシュが一致したコピー群ごとに keeper を 1 本選び、残りを
+   削除候補として提示する（この段階では何も削除しない）
+
+keeper の優先順位は決定的です: 末尾ゼロ埋めなし → 区分（カメラ素材 > その他 >
+アーカイブ > プロジェクト取込 > 複製フォルダ > スナップショット > キャッシュ）→
+浅いパス → 短いパス。更新日時は使いません（1980 年の日付があるため）。
+
+### 使い方
+
+```powershell
+# まず下見（内容を読まない）。削除判断には使えません
+python -m backupkit dedup scan --root "J:\0802-0807" --dry-run --json --no-full-hash
+
+# フル SHA-256 で照合して候補を表示（読み取りのみ）
+python -m backupkit dedup scan --root "J:\0802-0807" --root "J:\wtskrp" --dry-run --json
+
+# キャッシュを除いて走査
+python -m backupkit dedup scan --root "J:\mona_imboid_251121" --dry-run --exclude-cache
+```
+
+| オプション | 意味 |
+| --- | --- |
+| `--root PATH` | 走査対象（複数可）。C: / S: は拒否 |
+| `--dry-run` | **必須**。無い場合はエラー（削除は未実装） |
+| `--json` | JSON のみを stdout に出力 |
+| `--min-size BYTES` | 対象にする最小サイズ（既定 0） |
+| `--include-zero` | 0 バイトも対象（既定は除外） |
+| `--exclude-cache` | Cache / Proxy / Gallery 等を走査しない |
+| `--no-full-hash` | メタデータだけの下見（内容を読まない） |
+| `--algorithm` | sha256（既定）/ sha1 / md5 / blake2b |
+| `--sample-bytes` | 高速判定で各端から読むバイト数（既定 65536） |
+| `--max-groups` / `--max-files` | 解析グループ数 / 走査ファイル数の上限 |
+
+終了コードは `0`（候補なし）/ `2`（候補あり）/ `1`（エラー）です。
+
+### JSON の主なキー（`schema: backupkit.dedup/v1`）
+
+```text
+ok / command / mode / schema / tool / generated_at / dry_run / roots / options
+hash        : algorithm / full_hash / sample_bytes_per_end
+summary     : files_seen / files_skipped / groups_metadata / groups /
+              groups_by_status / review_required_groups / duplicate_files /
+              candidate_files / candidate_bytes / keeper_files /
+              hashed_files / hashed_bytes / sampled_files / sampled_bytes / elapsed_sec
+groups[]    : id / name / size / copies / kind / status / review_required /
+              hash_mismatch / keeper / keepers / candidates / reclaim_bytes /
+              subgroups / members
+safety      : delete_implemented=false / delete_enabled=false / dry_run_only=true /
+              requires_full_hash=true / requires_owner_approval=true /
+              write_operations=[] / policy_doc=docs/dedup-safety.md
+warnings[]  : 判定の限界・ゼロ埋め・C:/S: 除外などの注意
+```
+
+`groups[].status` は `verified`（全コピー内容一致）/ `split`（一部のみ一致）/
+`mismatch`（内容不一致）/ `unverified`（未照合）です。`members[].role` は
+`keeper` / `candidate` / `distinct` / `unverified` で、`risk` には
+`zero_filled_tail`（末尾ゼロ埋め = 未完コピー疑い）などが入ります。
+
+### デスクトップ UI
+
+「重複検出」タブで、選択中ドライブのチェック済みフォルダを対象に検出できます。
+グループ一覧（区分・名前・コピー数・余分容量・判定）と、選択グループの
+メンバー一覧（役割・パス・サイズ・リスク・フルハッシュ）を表示するだけで、
+**削除ボタンはありません**。UI の解析上限は 200 グループです。
+
+### 重複パターンの整理（J:\ 調査より）
+
+| パターン | 区分 | 扱い |
+| --- | --- | --- |
+| `Cam_Backup` / `Camera_BU` の丸ごと複製 | `backup_mirror` | keeper にしない（元フォルダを優先） |
+| Resolve の `MediaFiles\Jdisk` / `Kdisk` | `project_media` | 再リンク前提。自動削除対象外 |
+| `20260311_120610_BMCC6K` 等の日付スナップショット | `snapshot` | 所有者判断。ゼロ埋めは要確認 |
+| `Cache\0000000000.dvcc` 等の連番キャッシュ | `cache` | 再生成可能。自動化の最初の候補 |
+| ルート直下 zip の 2〜3 重 | `archive` | 同一内容なら 1 本残し |
+| `A011_/A012_/A222_*.braw` のカードダンプ | `camera_dump` | 内容一致時のみ 1 本残し |
+| `desktop.ini` / `IndexerVolumeGuid` 等 | `system_metadata` | 常に対象外 |
+
+---
+
+## 15. 自動削除の安全設計（未実装）
+
+削除は所有者の承認待ちで、**コードは存在しません**（`safety.delete_implemented=false`）。
+設計の全文は [`docs/dedup-safety.md`](docs/dedup-safety.md) にあります。要点:
+
+- フル SHA-256 一致だけを削除候補にする。同名＋同サイズは根拠にしない
+- keeper は「末尾ゼロ埋めなし」を必須とし、削除直前にサイズ・mtime・ハッシュを再検証
+- `C:` / `S:`、`$RECYCLE.BIN`、`System Volume Information`、システムメタデータ、
+  シンボリックリンク / ジャンクション、Resolve 取込メディアは常に対象外
+- 方式は **隔離移動 → ごみ箱 → 直接削除** の順で段階導入
+- 実行モードは **都度確認が既定**。全自動はキャッシュ区分などに限定し、
+  上限・クールダウン・ジャーナルを必須にする
+- 誤削除時は隔離ジャーナル / ごみ箱 / 保存先マニフェストの順で復元する
+- 1 回の実行上限、変更検出時の中止、ハードリンク除外、失敗の非 0 終了を必須要件とする
+
+---
 
 ## License
 
