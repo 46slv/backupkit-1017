@@ -25,6 +25,7 @@ from backupkit.planner import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_CONFIG = PROJECT_ROOT / "config.json"
 TEST_ROOT = PROJECT_ROOT / ".tmp" / "tests"
 TEST_ROOT.mkdir(parents=True, exist_ok=True)
 
@@ -183,7 +184,7 @@ class ConfigSafetyTests(unittest.TestCase):
             load_config(str(cfg_path))
 
     def test_cannot_use_c_or_s_as_destination(self) -> None:
-        config = load_config()
+        config = load_config(str(PROJECT_CONFIG))
         with self.assertRaises(UnsafePathError):
             resolve_destination(config, "C:\\backupkit-test")
         with self.assertRaises(UnsafePathError):
@@ -199,7 +200,7 @@ class EndToEndTests(unittest.TestCase):
         (source / "DCIM" / "100CANON" / "CLIP.MP4").write_bytes(b"mp4" * 200)
         dest_root = base / "dest"
         volume = fake_volume(source)
-        config = load_config()
+        config = load_config(str(PROJECT_CONFIG))
 
         selection = resolve_sources([volume], config, sources=[str(source)])
         plan = build_plan(selection, dest_root, config)

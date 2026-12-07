@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import threading
 import uuid
 import webbrowser
@@ -309,11 +310,14 @@ def serve(
     Handler.config = config
     Handler.jobs = jobs
 
+    class _Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+
     server: ThreadingHTTPServer | None = None
     last_error: OSError | None = None
     for candidate in range(start_port, min(start_port + 10, 65535) + 1):
         try:
-            server = ThreadingHTTPServer((bind_host, candidate), Handler)
+            server = _Server((bind_host, candidate), Handler)
             server.daemon_threads = True
             break
         except OSError as exc:
@@ -322,7 +326,12 @@ def serve(
         raise BackupError(f"UI サーバーを起動できません: {last_error}")
 
     actual_port = server.server_address[1]
-    display_host = "127.0.0.1" if bind_host in ("localhost", "::1") else bind_host
+    if bind_host == "localhost":
+        display_host = "127.0.0.1"
+    elif bind_host == "::1":
+        display_host = "[::1]"
+    else:
+        display_host = bind_host
     url = f"http://{display_host}:{actual_port}/"
     print(f"backupkit {__version__} UI: {url}")
     print("停止: Ctrl+C（ローカルホストのみ / shell=False / 削除なし）")
