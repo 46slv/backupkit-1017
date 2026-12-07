@@ -346,7 +346,10 @@ backupkit/
 │  ├─ desktop_ui.py   ローカル デスクトップ UI（tkinter/ttk、既定）
 │  ├─ ui.py           ローカル Web サーバー（webui）
 │  └─ web/            index.html / style.css / app.js
-├─ docs/dedup-safety.md  自動削除の安全設計（未実装・承認待ち）
+├─ docs/
+│  ├─ dedup-safety.md    自動削除の安全設計（未実装・承認待ち）
+│  ├─ jscan-findings.md  J:\ 重複調査の読み取り整理
+│  └─ dedup-report.md    dedup 実装報告
 ├─ tests/test_core.py
 ├─ tests/test_dedup.py
 ├─ tests/test_desktop_ui.py
@@ -445,6 +448,9 @@ warnings[]  : 判定の限界・ゼロ埋め・C:/S: 除外などの注意
 **削除ボタンはありません**。UI の解析上限は 200 グループです。
 
 ### 重複パターンの整理（J:\ 調査より）
+
+J:\ の調査結果の詳細（数値・抜き取り検証・7 パターン）は
+[`docs/jscan-findings.md`](docs/jscan-findings.md) に整理しています。
 
 | パターン | 区分 | 扱い |
 | --- | --- | --- |
