@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "backupkit"
+version = "1.0.0"
+description = "Camera backup toolkit with volume fingerprints and resumable manifests (1017)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "backupkit contributors" }]
+keywords = ["backup", "camera", "windows", "robocopy", "manifest"]
+classifiers = [
+  "Environment :: Win32 (MS Windows)",
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+]
+dependencies = []
+
+[project.scripts]
+backupctl = "backupkit.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["backupkit*"]
+
+[tool.setuptools.package-data]
+backupkit = ["web/*.html", "web/*.css", "web/*.js"]

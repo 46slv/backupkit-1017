@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>backupkit 1017 - カメラ素材の指紋バックアップ</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="aurora aurora-a" aria-hidden="true"></div>
+  <div class="aurora aurora-b" aria-hidden="true"></div>
+  <div class="grain" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 48 48" role="img" aria-label="backupkit">
+          <defs>
+            <linearGradient id="brandGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#76f7d4"></stop>
+              <stop offset="0.55" stop-color="#79b8ff"></stop>
+              <stop offset="1" stop-color="#b397ff"></stop>
+            </linearGradient>
+          </defs>
+          <rect x="8" y="8" width="32" height="32" rx="10" fill="url(#brandGrad)" opacity="0.16"></rect>
+          <ellipse cx="24" cy="24" rx="10.5" ry="10.5" fill="none" stroke="url(#brandGrad)" stroke-width="2.4"></ellipse>
+          <ellipse cx="24" cy="24" rx="4" ry="4" fill="url(#brandGrad)"></ellipse>
+          <path d="M24 13.5v-3.2M24 34.5v3.2M13.5 24h-3.2M34.5 24h3.2" stroke="url(#brandGrad)" stroke-width="2.2" stroke-linecap="round"></path>
+        </svg>
+      </div>
+      <div class="brand-copy">
+        <div class="brand-line">
+          <h1>backupkit</h1>
+          <span class="pill pill-id">1017</span>
+        </div>
+        <p>カメラ素材の指紋バックアップ / fingerprint first</p>
+      </div>
+    </div>
+    <div class="top-meta">
+      <span class="pill pill-local"><span class="dot"></span>localhost only</span>
+      <span class="pill pill-quiet">shell=False</span>
+      <span class="pill pill-quiet">削除なし</span>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="panel volumes-panel" aria-labelledby="volumesTitle">
+      <div class="panel-head">
+        <div>
+          <p class="eyebrow">01 / SOURCES</p>
+          <h2 id="volumesTitle">接続ボリューム</h2>
+        </div>
+        <button id="scanBtn" class="btn btn-ghost" type="button">再スキャン</button>
+      </div>
+      <p class="hint">C: と S: は常に対象外。USB 判定は DriveType ではなく BusType を併用します。</p>
+      <div id="volumeList" class="volume-list" aria-live="polite">
+        <div class="empty-state">
+          <span class="spinner" aria-hidden="true"></span>
+          <p>ボリュームを検出しています…</p>
+        </div>
+      </div>
+      <div class="legend">
+        <span><i class="legend-dot complete"></i>済</span>
+        <span><i class="legend-dot partial"></i>部分</span>
+        <span><i class="legend-dot missing"></i>未</span>
+        <span><i class="legend-dot unknown"></i>不明</span>
+      </div>
+    </section>
+
+    <div class="main-col">
+      <section class="panel dest-panel" aria-labelledby="destTitle">
+        <div class="panel-head compact">
+          <div>
+            <p class="eyebrow">02 / DESTINATION</p>
+            <h2 id="destTitle">保存先</h2>
+          </div>
+          <button id="destDefault" class="btn btn-mini" type="button">既定 J:\</button>
+        </div>
+        <div class="dest-row">
+          <label class="sr-only" for="destInput">保存先ルート</label>
+          <input id="destInput" class="dest-input" type="text" spellcheck="false" autocomplete="off"
+                 list="destOptions" placeholder="J:\ または E:\Ex-Cam">
+          <datalist id="destOptions"></datalist>
+          <button id="destApply" class="btn btn-soft" type="button">適用</button>
+        </div>
+        <div class="dest-info">
+          <span id="destState" class="status-chip unknown">未スキャン</span>
+          <span id="destFree" class="dest-free">空き容量: -</span>
+          <span class="dest-note">同じ物理ディスクへの保存は耐障害性が下がります</span>
+        </div>
+      </section>
+
+      <section class="panel workspace" aria-labelledby="workTitle">
+        <div class="workspace-head">
+          <div>
+            <p class="eyebrow">03 / WORKSPACE</p>
+            <h2 id="workTitle">バックアップ対象</h2>
+          </div>
+          <div id="sourceBadge" class="source-badge">ドライブ未選択</div>
+        </div>
+
+        <div id="sourceHead" class="source-head">
+          <p class="source-empty">左の一覧からカメラボリュームを選択してください。</p>
+        </div>
+        <div id="folderList" class="folder-list"></div>
+
+        <div class="metrics" aria-label="プラン概要">
+          <div class="metric">
+            <span class="metric-label">判定</span>
+            <strong id="metricVerdict" class="metric-value status-text unknown">—</strong>
+            <small id="metricReason">プラン未作成</small>
+          </div>
+          <div class="metric">
+            <span class="metric-label">動作</span>
+            <strong id="metricAction" class="metric-value">—</strong>
+            <small id="metricActionSub">plan で確認</small>
+          </div>
+          <div class="metric">
+            <span class="metric-label">対象ファイル</span>
+            <strong id="metricFiles" class="metric-value">—</strong>
+            <small id="metricFolders">0 フォルダ</small>
+          </div>
+          <div class="metric">
+            <span class="metric-label">ソース容量</span>
+            <strong id="metricBytes" class="metric-value">—</strong>
+            <small id="metricLatest">最新 mtime: —</small>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="planBtn" class="btn btn-primary" type="button">プラン作成</button>
+          <button id="dryBtn" class="btn btn-ghost" type="button">ドライラン</button>
+          <button id="runBtn" class="btn btn-run" type="button" disabled>バックアップ実行</button>
+          <span id="jobState" class="job-state" aria-live="polite">待機中</span>
+        </div>
+      </section>
+
+      <section id="planPanel" class="panel plan-panel" aria-labelledby="planTitle" hidden>
+        <div class="panel-head compact">
+          <div>
+            <p class="eyebrow">04 / PLAN</p>
+            <h2 id="planTitle">差分プラン</h2>
+          </div>
+          <span id="planStamp" class="plan-stamp"></span>
+        </div>
+        <div id="planWarnings" class="warnings"></div>
+        <div class="table-wrap">
+          <table class="plan-table">
+            <thead>
+              <tr>
+                <th>ソース</th>
+                <th>コピー先</th>
+                <th class="num">ファイル</th>
+                <th class="num">容量</th>
+              </tr>
+            </thead>
+            <tbody id="planRows"></tbody>
+          </table>
+        </div>
+        <div class="fingerprint-row">
+          <span class="fp-label">fingerprint</span>
+          <code id="fpKey">—</code>
+        </div>
+        <details class="commands">
+          <summary>robocopy コマンドを表示</summary>
+          <pre id="commands">—</pre>
+        </details>
+      </section>
+
+      <section class="panel activity" aria-labelledby="activityTitle">
+        <div class="panel-head compact">
+          <div>
+            <p class="eyebrow">05 / ACTIVITY</p>
+            <h2 id="activityTitle">アクティビティ</h2>
+          </div>
+          <button id="clearActivity" class="btn btn-mini" type="button">ログを消去</button>
+        </div>
+        <div id="activityList" class="activity-list" aria-live="polite">
+          <div class="activity-empty">まだ操作はありません。</div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <span>backupkit 1.0.0 / 1017</span>
+    <span>ローカル 127.0.0.1 のみ / robocopy /E /Z / 既存ファイルは削除しません</span>
+  </footer>
+
+  <dialog id="confirmDialog" class="confirm-dialog">
+    <form method="dialog" class="confirm-card">
+      <p class="eyebrow">CONFIRM</p>
+      <h2>実コピーを実行します</h2>
+      <p id="confirmText" class="confirm-text"></p>
+      <label class="check">
+        <input id="confirmCheck" type="checkbox">
+        <span>保存先・対象・空き容量を確認しました</span>
+      </label>
+      <div class="modal-actions">
+        <button value="cancel" class="btn btn-ghost" type="submit">キャンセル</button>
+        <button id="confirmRun" class="btn btn-run" type="button" disabled>実行する</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,59 @@
+{
+  "schema": "backupkit.config/v1",
+  "default_destination": "J:\\",
+  "secondary_destinations": [
+    "E:\\Ex-Cam"
+  ],
+  "destination_subdir": "backupkit",
+  "excluded_drives": [
+    "C",
+    "S"
+  ],
+  "camera_presets": [
+    "FX3",
+    "BMCC6K",
+    "S9",
+    "iPhone17promax"
+  ],
+  "camera_markers": [
+    "DCIM",
+    "M4ROOT",
+    "PRIVATE",
+    "AVCHD",
+    "XDROOT",
+    "MP_ROOT"
+  ],
+  "camera_extensions": [
+    ".braw",
+    ".r3d",
+    ".mov",
+    ".mp4",
+    ".mxf",
+    ".mts",
+    ".arw",
+    ".cr2",
+    ".cr3",
+    ".nef",
+    ".raf",
+    ".dng",
+    ".jpg",
+    ".jpeg",
+    ".heic",
+    ".crm",
+    ".rmv"
+  ],
+  "robocopy_args": [
+    "/E",
+    "/Z",
+    "/R:2",
+    "/W:1",
+    "/NP",
+    "/NFL",
+    "/NDL",
+    "/MT:8"
+  ],
+  "ui": {
+    "host": "127.0.0.1",
+    "port": 8765
+  }
+}
