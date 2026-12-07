@@ -37,6 +37,7 @@ from typing import Any, Callable, Iterable
 from . import APP_NAME, IDENTITY, __version__
 from .config import HARD_EXCLUDED_DRIVES
 from .drives import EXCLUDED_DIR_NAMES
+from .scoring import keeper_score, keeper_sort_key
 
 SCHEMA = "backupkit.dedup/v1"
 HASH_ALGORITHMS = ("sha256", "sha1", "md5", "blake2b")
@@ -97,7 +98,6 @@ KIND_PENALTY = {
     "cache": 60,
     "system_metadata": 90,
 }
-ZERO_TAIL_PENALTY = 1000
 
 KIND_JA = {
     "camera_dump": "カメラ素材",
@@ -566,10 +566,8 @@ def group_entries(
 
 
 def _keeper_sort_key(member: _Member) -> tuple:
-    entry = member.entry
-    risk = ZERO_TAIL_PENALTY if "zero_filled_tail" in member.risk else 0
-    penalty = KIND_PENALTY.get(entry.kind, 25)
-    return (risk + penalty, entry.depth, len(entry.path), entry.path.casefold())
+    """Skill-compatible score plus a hard zero-tail penalty (see scoring.py)."""
+    return keeper_sort_key(member.entry.path, member.entry.mtime_ns, member.risk)
 
 
 def _keeper_reason(member: _Member) -> str:
@@ -577,6 +575,7 @@ def _keeper_reason(member: _Member) -> str:
     if "zero_filled_tail" not in member.risk:
         parts.append("末尾ゼロなし")
     parts.append(f"深さ{member.entry.depth}")
+    parts.append(f"score {keeper_score(member.entry.path):.1f}")
     return " / ".join(parts)
 
 
@@ -700,7 +699,9 @@ def _analyze_group(
         bucket.sort(key=_keeper_sort_key)
         keeper = bucket[0]
         keeper.role = "keeper"
-        keepers.append(keeper.to_dict())
+        keeper_dict = keeper.to_dict()
+        keeper_dict["reason"] = _keeper_reason(keeper)
+        keepers.append(keeper_dict)
         subgroup_candidates = []
         for state in bucket[1:]:
             state.role = "candidate"

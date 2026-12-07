@@ -10,9 +10,14 @@
 - 既定の保存先: `J:\`（副: `E:\Ex-Cam`）
 - `C:` と `S:` は常に除外。削除・世代削除は行いません
 - 重複検出: `dedup scan`（同名+同サイズ → SHA-256 → 1 本残しの候補。**削除は未実装**）
+- 重複提案: `dedup propose`（j-drive-dedup スキルの KEEP/DELETE_CANDIDATE 提案。
+  `--verify` でフルハッシュ検証。**削除は未実装**）
+- メタデータ振り分け: `sort plan`（Exif/コンテナ/ファイル名から撮影日・カメラ別の案。
+  **移動は未実装**）
+- 常駐用の事前記録と軽量履歴: `inventory` / `history`（起動時の再スキャン不要）
 
 ```
-backupkit 1.1.0 / 1017
+backupkit 1.2.0 / 1017
 ```
 
 「1017」は OpenCode-Go / DeepSeek V4.1 Flash 1017 系列の作業識別子です。マニフェストと UI に記録されます。
@@ -84,6 +89,17 @@ python -m backupkit webui
 
 # 8) 重複検出（読み取りのみ。削除は未実装なので --dry-run が必須）
 python -m backupkit dedup scan --root "J:\0802-0807" --dry-run --json
+
+# 9) 重複の KEEP / DELETE_CANDIDATE 提案（j-drive-dedup 移植。削除は未実装）
+python -m backupkit dedup propose --root "J:\0802-0807" --dry-run --verify --json
+
+# 10) 撮影日・カメラ別の振り分け案（移動しない）
+python -m backupkit sort plan --root "J:\0802-0807" --dry-run --json
+
+# 11) 常駐用の事前記録と変更履歴（対象は読み取りのみ）
+python -m backupkit inventory update --root "J:\0802-0807" --trigger manual
+python -m backupkit inventory status --interval-hours 24
+python -m backupkit history show --limit 10
 ```
 
 `--source` でフォルダを明示できます。複数指定は同じドライブ内に限ります。
@@ -283,6 +299,12 @@ python -m backupkit webui
   実行経路を持たない（設計は `docs/dedup-safety.md`）
 - 重複判定に同名＋同サイズだけを使わない。フル SHA-256 一致だけを削除候補にする
 - 末尾ゼロ埋め（未完コピー）は削除候補にせず「要確認」として表示する
+- `dedup propose` の出力（提案 CSV/MD）は `--out` を明示した時だけ書く。
+  C:/S: と走査対象の中は拒否する
+- `sort plan` はメタデータを読むだけで移動・リネーム・コピーをしない
+- `inventory` / `history` は対象フォルダを読み取り専用で扱い、記録は状態
+  ディレクトリ（既定 `<repo>/.state`）へだけ書く。C:/S: と走査対象の中は拒否
+- 削除は所有者の決定（直接削除・都度確認）に沿って設計のみ。実行コードは未実装
 - manifest / state は同一フォルダ内の一時ファイル + `os.replace` で原子的に更新
 - 実コピーは CLI では `--yes`、UI では確認チェックが必要
 - 実コピー前に容量不足の可能性を警告（差分コピーのためブロックはしない）
@@ -306,10 +328,17 @@ python -m unittest discover -s tests -v
 - `GroupingAndKeeperTests` / `ScanFilterTests` / `HashingTests` / `CliTests` /
   `NoDeletionPathTests`（`tests/test_dedup.py`）: 重複検出のグループ化・keeper 選定・
   ゼロ埋め除外・フルハッシュ・CLI の `--dry-run --json`・削除経路が無いことの静的検査
+- `KeeperScoreTests` / `GroupingTests` / `VerificationTests` / `OutputTests` /
+  `CliTests`（`tests/test_jdrive.py`）: j-drive-dedup 移植（2 パス分類・スコア・
+  KEEP 1 本検査・`--verify`・提案出力形式・`--out` ガード）
+- `ExifTests` / `SortPlanTests` / `CliTests`（`tests/test_media.py`）: Exif/コンテナ/
+  ファイル名の日付・カメラ推定、振り分け案、無変更の確認
+- `InventoryTests` / `HistoryTests` / `CliTests`（`tests/test_inventory.py`）:
+  事前記録・鮮度・状態ディレクトリのガード・差分履歴・O(1) 状態・CLI
 
 実コピーのテストは `backupkit\.tmp\` 配下だけで行い、`J:` / `E:` へはコピーしません。
-重複検出のテストは OS の TEMP 配下（`tempfile.mkdtemp()`）だけで行い、生成物は
-削除せず残します（dedup は自分のテストデータも消さない方針）。
+重複検出・提案・振り分け・インベントリのテストは OS の TEMP 配下
+（`tempfile.mkdtemp()`）だけで行い、生成物は削除せず残します。
 テスト後の生成物は削除せず残します（既定は無変更）。
 
 ---
@@ -318,10 +347,14 @@ python -m unittest discover -s tests -v
 
 - 自動起動・常駐・スケジューラ連携（デスクトップ UI は手動起動のまま）
 - デスクトップ UI のウィンドウ位置・サイズ・分割位置の保存（現在は起動ごとに既定配置）
-- **重複ファイルの自動削除（検出まで実装済み。削除は所有者承認待ちで未実装。設計は
-  `docs/dedup-safety.md`）**
+- **重複ファイルの削除実行（所有者は「直接削除・都度確認」を決定。実装指示の競合が
+  解消するまで未実装。設計は `docs/dedup-safety.md`）**
+- 削除の承認フロー（候補一覧 → パス明示承認 → 再ハッシュ → 削除ログ）の実装
 - 重複検出のハードリンク（同一ファイルの別パス）検出と候補除外
 - 重複検出の中断・再開（現在は毎回フル走査）
+- 常駐デーモン本体・fs 監視・履歴ローテーション（記録形式と CLI は実装済み）
+- メタデータ振り分けの実行（移動・リネームは未実装。案の提示のみ）
+- HEIC の Exif 読み取り（現在はファイル名 → mtime にフォールバック）
 - 世代保持・ローテーション・古いバックアップの削除
 - クラウド / ネットワーク認証、NAS への転送最適化
 - 途中再開の robocopy ジョブ管理（`/Z` による再開は robocopy 任せ）
@@ -340,6 +373,11 @@ backupkit/
 │  ├─ fingerprint.py  指紋計算・キー
 │  ├─ manifest.py     manifest / state / 済・部分・未判定
 │  ├─ dedup.py        重複検出（同名+同サイズ → SHA-256 → 1 本残し。読み取り専用）
+│  ├─ scoring.py      残す1本のスコア（j-drive-dedup の重み）
+│  ├─ jdrive.py       j-drive-dedup 移植（2 パス分類・提案 CSV/MD・検証）
+│  ├─ media.py        Exif/コンテナ/ファイル名による撮影日・カメラ推定と振り分け案
+│  ├─ inventory.py    常駐用の事前記録（状態ディレクトリ・トリガー・鮮度）
+│  ├─ history.py      軽量な変更履歴（追記 JSONL + O(1) 状態）
 │  ├─ planner.py      ソース解決・安全検査・plan・robocopy 実行
 │  ├─ service.py      CLI と UI の共通処理
 │  ├─ cli.py          backupctl
@@ -347,11 +385,17 @@ backupkit/
 │  ├─ ui.py           ローカル Web サーバー（webui）
 │  └─ web/            index.html / style.css / app.js
 ├─ docs/
-│  ├─ dedup-safety.md    自動削除の安全設計（未実装・承認待ち）
-│  ├─ jscan-findings.md  J:\ 重複調査の読み取り整理
-│  └─ dedup-report.md    dedup 実装報告
+│  ├─ dedup-safety.md        直接削除・都度確認の安全設計（削除は未実装）
+│  ├─ jdrive-port.md         j-drive-dedup スキルの移植記録
+│  ├─ jscan-findings.md      J:\ 重複調査の読み取り整理
+│  ├─ metadata-sort.md       撮影日・カメラ別の振り分け設計
+│  ├─ resident-inventory.md  常駐インベントリ・NAS 定期検出・履歴の設計
+│  └─ dedup-report.md        1.1.0 時点の実装報告
 ├─ tests/test_core.py
 ├─ tests/test_dedup.py
+├─ tests/test_jdrive.py
+├─ tests/test_media.py
+├─ tests/test_inventory.py
 ├─ tests/test_desktop_ui.py
 ├─ config.json
 ├─ backupctl.cmd
@@ -385,9 +429,28 @@ J:\ の重複調査（26,465 グループ / 62,101 ファイル / 余分 1.76 Ti
 4. **1 本残し**: フルハッシュが一致したコピー群ごとに keeper を 1 本選び、残りを
    削除候補として提示する（この段階では何も削除しない）
 
-keeper の優先順位は決定的です: 末尾ゼロ埋めなし → 区分（カメラ素材 > その他 >
-アーカイブ > プロジェクト取込 > 複製フォルダ > スナップショット > キャッシュ）→
-浅いパス → 短いパス。更新日時は使いません（1980 年の日付があるため）。
+keeper の優先順位は決定的です: 末尾ゼロ埋めなし → j-drive-dedup と同じ重み
+（`$RECYCLE.BIN` +200 / 日付スナップショット +100 / `Cache` +90 / `Cam_Backup` +80 /
+`Camera_BU` +75 / `MediaFiles` +70 / 深さ ×0.1）→ 古い mtime → 短いパス。
+重みの実装は `backupkit/scoring.py` です。
+
+### 重複提案（j-drive-dedup 移植）
+
+```powershell
+# 提案のみ（メタデータ判定。内容は未確認）
+python -m backupkit dedup propose --root "J:\0802-0807" --dry-run --out "$env:TEMP\dedup-proposals"
+
+# フルハッシュ検証まで（読み取りのみ。SAFE_TO_DELETE を付与）
+python -m backupkit dedup propose --root "J:\0802-0807" --dry-run --verify --json
+```
+
+- `(小文字名, サイズ)` の 2 パス分類、フォルダは `(小文字名, 累計サイズ)`
+- 1 グループ **KEEP ちょうど 1 本** を検査し、KEEP が候補に混ざったら全体中止
+- 出力: `keep_delete_proposals.csv` / `proposals.md` / `file_groups.tsv` /
+  `dir_groups.tsv` / `report.md` / `verification.csv`（`--verify` 時）
+- 出力は `--out` を明示した時だけ。C:/S: と走査対象の中は拒否
+- 詳細: [`docs/jdrive-port.md`](docs/jdrive-port.md)
+
 
 ### 使い方
 
@@ -464,20 +527,64 @@ J:\ の調査結果の詳細（数値・抜き取り検証・7 パターン）�
 
 ---
 
-## 15. 自動削除の安全設計（未実装）
+## 15. 削除の安全設計（直接削除・都度確認 / 実行は未実装）
 
-削除は所有者の承認待ちで、**コードは存在しません**（`safety.delete_implemented=false`）。
-設計の全文は [`docs/dedup-safety.md`](docs/dedup-safety.md) にあります。要点:
+所有者の決定: **直接削除（ごみ箱経由なし）・都度確認（候補一覧 → 承認 → 承認分のみ
+実行）・全自動なし**。ただし削除実行の実装指示と「承認フロー待ちで削除経路を
+作らない」指示が併存しているため、**実行コードは存在しません**
+（`safety.delete_implemented=false`）。設計の全文は
+[`docs/dedup-safety.md`](docs/dedup-safety.md) にあります。要点:
 
 - フル SHA-256 一致だけを削除候補にする。同名＋同サイズは根拠にしない
 - keeper は「末尾ゼロ埋めなし」を必須とし、削除直前にサイズ・mtime・ハッシュを再検証
 - `C:` / `S:`、`$RECYCLE.BIN`、`System Volume Information`、システムメタデータ、
   シンボリックリンク / ジャンクション、Resolve 取込メディアは常に対象外
-- 方式は **隔離移動 → ごみ箱 → 直接削除** の順で段階導入
-- 実行モードは **都度確認が既定**。全自動はキャッシュ区分などに限定し、
-  上限・クールダウン・ジャーナルを必須にする
-- 誤削除時は隔離ジャーナル / ごみ箱 / 保存先マニフェストの順で復元する
+- 「都度確認」の定義: パス・サイズ・ハッシュ一致の証拠・空き確保量を提示し、
+  所有者が承認した分だけ実行する。承認はパスを明示する（一括承認は不可）
+- 誤削除時は削除ログ → backupkit 保存先 → 旧ドライブ/別コピー → 復旧ツールの順で復元
 - 1 回の実行上限、変更検出時の中止、ハードリンク除外、失敗の非 0 終了を必須要件とする
+
+---
+
+## 16. メタデータ振り分け（`sort plan` / 移動しない）
+
+Exif 撮影日時・カメラ機種、動画のコンテナ（`moov/mvhd`）とファイル名から、
+撮影日・カメラ別の振り分け案を作ります。**移動・リネーム・コピーは未実装**です。
+
+```powershell
+python -m backupkit sort plan --root "J:\0802-0807" --dry-run
+python -m backupkit sort plan --root "J:\0802-0807" --by camera --json
+python -m backupkit sort plan --root "J:\0802-0807" --no-metadata   # 高速な下見
+```
+
+- 優先順位: Exif → コンテナ → ファイル名 → mtime（1980 年の番兵は不採用）
+- 既定の案: `年/YYYY-MM-DD/カメラ`、日付不明は `_undated/unknown`
+- `summary.date_sources` で日付の出所別件数、`files[].confidence` で信頼度を確認
+- 詳細: [`docs/metadata-sort.md`](docs/metadata-sort.md)
+
+---
+
+## 17. 常駐インベントリ・履歴（`inventory` / `history`）
+
+起動のたびに数百万ファイルを再スキャンしないための事前記録です。常駐側（または
+NAS 上のスケジュールタスク）が `inventory update` を実行し、CLI/UI は記録を
+読むだけにします。
+
+```powershell
+python -m backupkit inventory update --root "J:\0802-0807" --trigger scheduled
+python -m backupkit inventory show --json
+python -m backupkit inventory status --interval-hours 24   # 要更新なら終了コード 2
+python -m backupkit inventory candidates --limit 20        # 記録からの下見（内容未確認）
+python -m backupkit history show --limit 10
+python -m backupkit history state
+```
+
+- 記録先: `<repo>/.state`（`BACKUPKIT_STATE` / `--state-dir` で変更）。C:/S: と
+  走査対象の中は拒否
+- 記録は相対パス・サイズ・mtime の 3 要素配列（214k ファイルで 15 MB 前後）
+- 変更履歴は追記 JSONL（`history/changes.jsonl`）＋ O(1) 状態（`history/state.json`）
+- 常駐デーモン本体・fs 監視・履歴ローテーションは未実装（設計のみ）
+- 詳細: [`docs/resident-inventory.md`](docs/resident-inventory.md)
 
 ---
 

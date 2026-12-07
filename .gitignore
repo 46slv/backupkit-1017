@@ -4,6 +4,7 @@ __pycache__/
 .venv/
 venv/
 .tmp/
+.state/
 *.log
 *.lnk
 .DS_Store

@@ -22,6 +22,10 @@ from .dedup import (
     DedupError,
     ScanOptions,
 )
+from . import jdrive
+from . import history, inventory, media
+from .history import HistoryError
+from .inventory import InventoryError, TRIGGERS as INVENTORY_TRIGGERS
 from .fingerprint import FingerprintError
 from .manifest import ManifestError
 from .planner import BackupError
@@ -213,6 +217,182 @@ def _print_dedup(data: dict[str, Any]) -> None:
     print("終了コード: 2（削除候補あり）/ 0（候補なし）")
 
 
+def _print_proposals(data: dict[str, Any]) -> None:
+    summary = data.get("summary") or {}
+    verification = data.get("verification") or {}
+    print(
+        f"backupkit {__version__} / {IDENTITY} - 重複提案（read-only / 提案のみ / 削除は未実装）"
+    )
+    print(f"対象: {', '.join(data.get('roots') or [])}")
+    print(
+        f"走査: files={data.get('scan', {}).get('files', 0):,} / "
+        f"ファイルグループ={summary.get('file_groups', 0):,} / "
+        f"フォルダグループ={len(data.get('dir_groups') or []):,}"
+    )
+    print(
+        f"提案: KEEP={summary.get('keep', 0):,} / "
+        f"DELETE_CANDIDATE={summary.get('delete_candidates', 0):,} 本 / "
+        f"余分 {_size(summary.get('dup_bytes'))}（同名同サイズ基準の上限）"
+    )
+    if verification.get("executed"):
+        print(
+            f"ハッシュ検証: SAFE_TO_DELETE={summary.get('safe_to_delete', 0):,} 本 "
+            f"({_size(summary.get('safe_to_delete_bytes'))}) / "
+            f"内容不一致={summary.get('hash_mismatch', 0):,} / "
+            f"失敗={summary.get('hash_error', 0):,}"
+        )
+    else:
+        print("ハッシュ検証: 未実行（--verify でフル SHA-256 照合。照合なしでは削除不可）")
+    print("")
+    top = len(data.get("groups") or [])
+    for group in (data.get("groups") or [])[:40]:
+        print(
+            f"[{group['group_id']}] {group['name']}  {_size(group['size'])} × "
+            f"{group['copies']}本  余分 {_size(group['dup_bytes'])}  "
+            f"(score {group['keeper_score']:.1f})"
+        )
+        print(f"    KEEP: {group['keeper']}")
+        for candidate in group["candidates"][:8]:
+            print(f"    候補: {candidate}")
+        hidden = len(group["candidates"]) - 8
+        if hidden > 0:
+            print(f"    ... 他 {hidden:,} 件（--json / --out で全件）")
+    if top > 40:
+        print(f"... 他 {top - 40:,} グループ（--json / --out で全件）")
+    print("")
+    for warning in data.get("warnings") or []:
+        print(f"注意: {warning}")
+    for path in (data.get("outputs") or {}).values():
+        print(f"出力: {path}")
+    print("")
+    print("削除・移動・リネームは実行していません（削除機能は未実装。設計は docs/dedup-safety.md）。")
+
+
+def _print_sort(data: dict[str, Any]) -> None:
+    summary = data.get("summary") or {}
+    print(f"backupkit {__version__} / {IDENTITY} - 撮影日・カメラ別の振り分け案（移動しません）")
+    print(f"対象: {', '.join(data.get('roots') or [])}")
+    print(
+        f"走査: files={summary.get('files', 0):,} / 日付あり={summary.get('dated', 0):,} / "
+        f"日付なし={summary.get('undated', 0):,} / 合計 {_size(summary.get('bytes'))}"
+    )
+    cameras = summary.get("cameras") or {}
+    if cameras:
+        top = ", ".join(
+            f"{name}={count:,}" for name, count in list(cameras.items())[:8]
+        )
+        print(f"カメラ: {top}")
+    sources = summary.get("date_sources") or {}
+    if sources:
+        print("日付の出所: " + ", ".join(f"{k}={v:,}" for k, v in sources.items()))
+    print("")
+    print("振り分け案（上位 30 フォルダ）")
+    for group in (data.get("groups") or [])[:30]:
+        print(
+            f"  {group['folder']}  files={group['files']:,}  {_size(group['bytes'])}"
+        )
+        for sample in group["samples"][:3]:
+            print(f"    - {sample}")
+    hidden = len(data.get("groups") or []) - 30
+    if hidden > 0:
+        print(f"  ... 他 {hidden:,} フォルダ（--json で全件）")
+    print("")
+    for warning in data.get("warnings") or []:
+        print(f"注意: {warning}")
+    print("移動・リネーム・コピーは実行していません。")
+
+
+def _print_inventory_update(data: dict[str, Any]) -> None:
+    summary = data.get("summary") or {}
+    print(f"backupkit {__version__} / {IDENTITY} - 常駐用インベントリ更新")
+    print(f"状態: {data.get('state_dir')}")
+    print(
+        f"トリガー: {data.get('trigger')} / roots={summary.get('roots', 0)} / "
+        f"files={summary.get('files', 0):,} / changed_roots={summary.get('changed_roots', 0)}"
+    )
+    for item in data.get("roots") or []:
+        fingerprint = item.get("fingerprint") or {}
+        duplicates = item.get("duplicates") or {}
+        delta = item.get("delta") or {}
+        print(
+            f"  {item['root']}  files={fingerprint.get('file_count', 0):,}  "
+            f"{_size(fingerprint.get('bytes'))}  "
+            f"重複候補={duplicates.get('candidate_files', 0):,}"
+            f"（{_size(duplicates.get('candidate_bytes'))}）  "
+            f"差分 +{delta.get('added', 0)}/-{delta.get('removed', 0)}"
+            f"~{delta.get('changed', 0)}"
+        )
+    print("対象フォルダは読み取りのみ。記録と履歴だけを状態ディレクトリへ書きました。")
+
+
+def _print_inventory_show(data: dict[str, Any]) -> None:
+    print(f"backupkit {__version__} / {IDENTITY} - 常駐用インベントリ（読み取り）")
+    print(f"状態: {data.get('state_dir')} / 記録 {data.get('count', 0)} 件")
+    for item in data.get("records") or []:
+        fingerprint = item.get("fingerprint") or {}
+        duplicates = item.get("duplicates") or {}
+        print(
+            f"  {item['root']}\n"
+            f"    記録: {item.get('generated_at')} ({item.get('trigger')})\n"
+            f"    files={fingerprint.get('file_count', 0):,}  {_size(fingerprint.get('bytes'))}  "
+            f"tree={str(fingerprint.get('tree_digest') or '')[:23]}\n"
+            f"    重複候補: {duplicates.get('candidate_files', 0):,} 本 / "
+            f"{_size(duplicates.get('candidate_bytes'))}（内容未確認）"
+        )
+        for file_row in item.get("files") or []:
+            print(f"    - {file_row['path']}  {_size(file_row['size'])}")
+    print("削除・移動は行いません。記録を読んだだけです。")
+
+
+def _print_inventory_status(data: dict[str, Any]) -> None:
+    print(f"backupkit {__version__} / {IDENTITY} - 常駐用インベントリの状態")
+    print(f"状態: {data.get('state_dir')} / 更新期限 {data.get('interval_hours')} 時間")
+    records = data.get("records") or []
+    if not records:
+        print("記録がありません（inventory update を実行してください）。")
+    for item in records:
+        age = item.get("age_hours")
+        age_text = "—" if age is None else f"{age:.2f}h"
+        print(
+            f"  {item['root']}  age={age_text}  "
+            f"{'要更新' if item.get('stale') else '新しい'}  "
+            f"files={item.get('files')}  重複候補="
+            f"{(item.get('duplicates') or {}).get('candidate_files', 0):,}"
+        )
+    history_summary = data.get("history") or {}
+    print(
+        f"履歴: {history_summary.get('path')}  "
+        f"{history_summary.get('bytes', 0):,} バイト / "
+        f"{history_summary.get('records', 0):,} 記録"
+    )
+    if data.get("due"):
+        print("要更新: " + ", ".join(str(root) for root in data["due"]))
+
+
+def _print_history(data: dict[str, Any], mode: str) -> None:
+    if mode == "state":
+        print(f"backupkit {__version__} / {IDENTITY} - 変更履歴の現在状態")
+        for root, item in (data.get("roots") or {}).items():
+            print(
+                f"  {root}\n"
+                f"    更新: {item.get('updated_at')}  files={item.get('files')}  "
+                f"bytes={item.get('bytes')}  records={item.get('records')}"
+            )
+        if not data.get("roots"):
+            print("記録がありません。")
+        return
+    print(f"backupkit {__version__} / {IDENTITY} - 変更履歴（軽量 JSONL）")
+    print(f"履歴: {data.get('path')} / 表示 {len(data.get('changes') or [])} 件")
+    for record in data.get("changes") or []:
+        print(
+            f"  {record.get('ts')}  {record.get('trigger')}  {record.get('root')}\n"
+            f"    +{record.get('added', 0)} / -{record.get('removed', 0)} / "
+            f"~{record.get('changed', 0)}  files={record.get('files')}  {record.get('id')}"
+        )
+    if not data.get("changes"):
+        print("履歴がありません。")
+
+
 def _handle_error(args: argparse.Namespace, message: str) -> int:
     if getattr(args, "json", False):
         _emit_json({"ok": False, "command": getattr(args, "command", None), "error": message})
@@ -236,11 +416,12 @@ def build_parser() -> argparse.ArgumentParser:
         "終了コード:\n"
         "  0 = 既に済み / 成功 / 重複候補なし\n"
         "  2 = 未バックアップ / 差分あり（plan と --dry-run の正常な作業あり）\n"
-        "      重複検出（dedup scan --dry-run）で削除候補あり\n"
+        "      重複検出（dedup scan/propose --dry-run）で削除候補あり\n"
+        "      inventory status で更新期限を過ぎた記録あり\n"
         "  1 = エラー\n\n"
-        "削除について:\n"
-        "  backupkit は削除・移動・リネームを実行しません。dedup は検出のみで、\n"
-        "  削除機能は未実装です（設計: docs/dedup-safety.md）。\n\n"
+        "削除・移動について:\n"
+        "  backupkit は削除・移動・リネームを実行しません。dedup は検出と提案のみで、\n"
+        "  削除機能は未実装です（設計: docs/dedup-safety.md）。sort plan も移動しません。\n\n"
         "設定の探索順:\n"
         "  --config PATH > BACKUPKIT_CONFIG > %APPDATA%\\backupkit\\config.json\n"
         "  > ツール同梱の config.json（読むだけで自動作成はしません）\n"
@@ -351,6 +532,173 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-files", type=int, default=None, metavar="N", help="走査するファイル数の上限"
     )
 
+    p_dedup_propose = dedup_sub.add_parser(
+        "propose",
+        help="j-drive-dedup 形式の KEEP / DELETE_CANDIDATE 提案を作る（削除は未実装）",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "j-drive-dedup スキルの 20-group / 40-proposals を移植した提案モードです。\n"
+            "同名＋同サイズの 2 パス グループ化、フォルダは (名前, 累計サイズ) で束ね、\n"
+            "「残す1本」スコアで KEEP を 1 本だけ決め、残りを DELETE_CANDIDATE にします。\n"
+            "KEEP が 1 本でない・KEEP が候補に混ざる場合は全体を中止します。\n"
+            "--verify を付けたときだけフル SHA-256 照合を行い、SAFE_TO_DELETE を付けます。\n\n"
+            "終了コード:\n"
+            "  0 = 削除候補なし\n"
+            "  2 = 削除候補あり（提案のみ。削除は実行しません）\n"
+            "  1 = エラー\n"
+        ),
+    )
+    p_dedup_propose.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
+    p_dedup_propose.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+    p_dedup_propose.add_argument(
+        "--root",
+        metavar="PATH",
+        action="append",
+        required=True,
+        help="走査対象フォルダ（複数可。C:/S: は拒否）",
+    )
+    p_dedup_propose.add_argument(
+        "--dry-run", action="store_true", help="必須。提案のみで、対象へは書き込まない"
+    )
+    p_dedup_propose.add_argument(
+        "--out",
+        metavar="DIR",
+        default=None,
+        help="提案ファイルの出力先（proposals.md / CSV / TSV）。走査対象の中と C:/S: は拒否",
+    )
+    p_dedup_propose.add_argument(
+        "--min-copies", type=int, default=2, metavar="N", help="重複とみなす最小コピー数（既定 2）"
+    )
+    p_dedup_propose.add_argument(
+        "--top", type=int, default=50, metavar="N", help="Markdown に載せる上位グループ数（既定 50）"
+    )
+    p_dedup_propose.add_argument(
+        "--verify",
+        action="store_true",
+        help="候補と KEEP をフル SHA-256 で照合し、SAFE_TO_DELETE を付ける（読み取りのみ）",
+    )
+    p_dedup_propose.add_argument(
+        "--no-dirs", action="store_true", help="フォルダ単位の重複は調べない"
+    )
+    p_dedup_propose.add_argument(
+        "--include-empty-dirs", action="store_true", help="空フォルダもフォルダ重複の対象にする"
+    )
+    p_dedup_propose.add_argument(
+        "--exclude-cache", action="store_true", help="Cache / Proxy / Gallery 等を走査しない"
+    )
+    p_dedup_propose.add_argument(
+        "--algorithm",
+        choices=("sha256", "sha1", "md5", "blake2b"),
+        default="sha256",
+        help="--verify のハッシュ方式（既定 sha256）",
+    )
+    p_dedup_propose.add_argument(
+        "--max-groups", type=int, default=None, metavar="N", help="解析するファイルグループ数の上限"
+    )
+    p_dedup_propose.add_argument(
+        "--max-files", type=int, default=None, metavar="N", help="走査するファイル数の上限"
+    )
+
+    p_sort = sub.add_parser(
+        "sort",
+        help="メタデータ（Exif/コンテナ/ファイル名）から撮影日・カメラ別の振り分け案を作る",
+        description=(
+            "ファイルを撮影日・カメラ別に振り分ける「案」を作ります。\n"
+            "移動・リネーム・コピーは実装していません（読み取り専用）。"
+        ),
+    )
+    sort_sub = p_sort.add_subparsers(dest="sort_mode", required=True)
+    p_sort_plan = sort_sub.add_parser(
+        "plan",
+        help="振り分け案を表示（移動しない）",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="終了コード: 0 = 成功 / 1 = エラー\n",
+    )
+    p_sort_plan.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
+    p_sort_plan.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+    p_sort_plan.add_argument(
+        "--root", metavar="PATH", action="append", required=True,
+        help="対象フォルダ（複数可。C:/S: は拒否）",
+    )
+    p_sort_plan.add_argument(
+        "--dry-run", action="store_true", help="書込みなし（常に読み取りのみ）",
+    )
+    p_sort_plan.add_argument(
+        "--by", choices=("both", "date", "camera"), default="both",
+        help="振り分け軸（既定 both = 年/日付/カメラ）",
+    )
+    p_sort_plan.add_argument(
+        "--no-metadata", action="store_true",
+        help="Exif/コンテナを読まず、ファイル名と mtime だけで推定する（高速）",
+    )
+    p_sort_plan.add_argument(
+        "--max-files", type=int, default=None, metavar="N", help="処理するファイル数の上限",
+    )
+
+    p_inventory = sub.add_parser(
+        "inventory",
+        help="常駐プロセス用の事前記録（スキャン結果の記録・表示・鮮度確認）",
+        description=(
+            "フォルダのスキャン結果を状態ディレクトリに記録し、CLI/UI は記録を読むだけにします。\n"
+            "対象フォルダは読み取りのみ。状態（既定 <repo>/.state）へだけ書きます。"
+        ),
+    )
+    inventory_sub = p_inventory.add_subparsers(dest="inventory_mode", required=True)
+    p_inv_update = inventory_sub.add_parser("update", help="メタデータを走査して記録と履歴を更新")
+    p_inv_update.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
+    p_inv_update.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+    p_inv_update.add_argument(
+        "--root", metavar="PATH", action="append", required=True,
+        help="記録するフォルダ（複数可。C:/S: は拒否）",
+    )
+    p_inv_update.add_argument(
+        "--state-dir", metavar="PATH", default=None,
+        help="状態ディレクトリ（既定 <repo>/.state、環境変数 BACKUPKIT_STATE）",
+    )
+    p_inv_update.add_argument(
+        "--trigger", choices=INVENTORY_TRIGGERS, default="manual",
+        help="更新トリガー（manual / startup / interval / scheduled / fs-change）",
+    )
+    p_inv_update.add_argument(
+        "--max-files", type=int, default=None, metavar="N", help="走査するファイル数の上限",
+    )
+
+    p_inv_show = inventory_sub.add_parser("show", help="記録を読む（再スキャンしない）")
+    p_inv_show.add_argument("--state-dir", metavar="PATH", default=None)
+    p_inv_show.add_argument("--root", metavar="PATH", default=None, help="特定の記録だけ表示")
+    p_inv_show.add_argument("--files", action="store_true", help="ファイル一覧も表示（最大 1000）")
+    p_inv_show.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+
+    p_inv_status = inventory_sub.add_parser("status", help="記録の鮮度（要更新か）を表示")
+    p_inv_status.add_argument("--state-dir", metavar="PATH", default=None)
+    p_inv_status.add_argument(
+        "--interval-hours", type=float, default=24.0, metavar="H",
+        help="この時間を超えた記録を「要更新」とする（既定 24）",
+    )
+    p_inv_status.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+
+    p_inv_candidates = inventory_sub.add_parser(
+        "candidates", help="記録から重複候補を下見（メタデータのみ）"
+    )
+    p_inv_candidates.add_argument("--state-dir", metavar="PATH", default=None)
+    p_inv_candidates.add_argument("--root", metavar="PATH", default=None)
+    p_inv_candidates.add_argument("--limit", type=int, default=50, metavar="N")
+    p_inv_candidates.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+
+    p_history = sub.add_parser(
+        "history",
+        help="軽量な変更履歴（追記 JSONL + 現在状態インデックス）",
+    )
+    history_sub = p_history.add_subparsers(dest="history_mode", required=True)
+    p_hist_show = history_sub.add_parser("show", help="変更履歴を新しい順に表示")
+    p_hist_show.add_argument("--state-dir", metavar="PATH", default=None)
+    p_hist_show.add_argument("--limit", type=int, default=20, metavar="N")
+    p_hist_show.add_argument("--root", metavar="PATH", default=None)
+    p_hist_show.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+    p_hist_state = history_sub.add_parser("state", help="現在状態（O(1) インデックス）を表示")
+    p_hist_state.add_argument("--state-dir", metavar="PATH", default=None)
+    p_hist_state.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+
     p_webui = sub.add_parser("webui", help="従来のローカル Web UI（127.0.0.1 のみ）を起動")
     p_webui.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
     p_webui.add_argument("--host", default=None, help="127.0.0.1 / localhost / ::1 のみ")
@@ -364,7 +712,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        config: Config = load_config(args.config)
+        config: Config = load_config(getattr(args, "config", None))
         if args.command == "scan":
             data = service.scan(
                 config,
@@ -416,13 +764,149 @@ def main(argv: list[str] | None = None) -> int:
                 _print_run(result, args.dry_run)
             return int(result.get("exit_code", EXIT_ERROR))
 
+        if args.command == "sort":
+            if args.sort_mode != "plan":
+                parser.error(f"unknown sort mode: {args.sort_mode}")
+            data = media.build_sort_plan(
+                args.root,
+                media.SortOptions(
+                    by=args.by,
+                    read_metadata=not args.no_metadata,
+                    max_files=args.max_files,
+                ),
+                excluded_drives=config.excluded_drives,
+            )
+            if args.json:
+                _emit_json(data)
+            else:
+                _print_sort(data)
+            return EXIT_OK
+
+        if args.command == "inventory":
+            if args.inventory_mode == "update":
+                data = inventory.update(
+                    args.root,
+                    state_dir=args.state_dir,
+                    trigger=args.trigger,
+                    max_files=args.max_files,
+                    excluded_drives=config.excluded_drives,
+                )
+                if args.json:
+                    _emit_json(data)
+                else:
+                    _print_inventory_update(data)
+                return EXIT_OK
+            if args.inventory_mode == "show":
+                data = inventory.show(
+                    state_dir=args.state_dir,
+                    root=args.root,
+                    include_files=args.files,
+                )
+                if args.json:
+                    _emit_json(data)
+                else:
+                    _print_inventory_show(data)
+                return EXIT_OK
+            if args.inventory_mode == "status":
+                data = inventory.status(
+                    state_dir=args.state_dir, interval_hours=args.interval_hours
+                )
+                if args.json:
+                    _emit_json(data)
+                else:
+                    _print_inventory_status(data)
+                return EXIT_DIFF if data["due"] else EXIT_OK
+            if args.inventory_mode == "candidates":
+                data = inventory.candidate_preview(
+                    state_dir=args.state_dir, root=args.root, limit=args.limit
+                )
+                if args.json:
+                    _emit_json(data)
+                else:
+                    print(
+                        f"backupkit {__version__} / {IDENTITY} - 記録からの重複候補（下見）"
+                    )
+                    for row in data["candidates"]:
+                        print(
+                            f"  {row['name']}  {_size(row['size'])} × {row['copies']}  "
+                            f"余分 {_size(row['reclaim_bytes'])}"
+                        )
+                        print(f"    KEEP: {row['keeper']}")
+                        for path in row["candidates"][:5]:
+                            print(f"    候補: {path}")
+                    print(f"  ... 全 {data['count']:,} グループ")
+                    print(data["note"])
+                return EXIT_OK
+            parser.error(f"unknown inventory mode: {args.inventory_mode}")
+
+        if args.command == "history":
+            if args.history_mode == "show":
+                data = history.read_changes(
+                    args.state_dir or inventory.default_state_dir(),
+                    limit=args.limit,
+                    root=args.root,
+                )
+                payload = {
+                    "ok": True,
+                    "path": str(
+                        history.changes_path(
+                            args.state_dir or inventory.default_state_dir()
+                        )
+                    ),
+                    "changes": data,
+                }
+                if args.json:
+                    _emit_json(payload)
+                else:
+                    _print_history(payload, "show")
+                return EXIT_OK
+            if args.history_mode == "state":
+                state_dir = args.state_dir or inventory.default_state_dir()
+                payload = {**history.read_state(state_dir), "ok": True}
+                if args.json:
+                    _emit_json(payload)
+                else:
+                    _print_history(payload, "state")
+                return EXIT_OK
+            parser.error(f"unknown history mode: {args.history_mode}")
+
         if args.command == "dedup":
-            if args.dedup_mode != "scan":
+            if args.dedup_mode not in ("scan", "propose"):
                 parser.error(f"unknown dedup mode: {args.dedup_mode}")
             if not args.dry_run:
                 raise DedupError(
-                    "削除の実行は実装していません。`dedup scan --dry-run` で検出のみ行ってください。"
+                    "削除の実行は実装していません。`dedup scan|propose --dry-run` で検出のみ行ってください。"
                 )
+            if args.dedup_mode == "propose":
+                options = jdrive.ProposalOptions(
+                    min_copies=args.min_copies,
+                    include_empty_dirs=args.include_empty_dirs,
+                    include_dirs=not args.no_dirs,
+                    exclude_cache=args.exclude_cache,
+                    max_files=args.max_files,
+                    max_groups=args.max_groups,
+                    top=args.top,
+                    verify=args.verify,
+                    algorithm=args.algorithm,
+                )
+                data = jdrive.plan_proposals(
+                    args.root, options, excluded_drives=config.excluded_drives
+                )
+                if args.out:
+                    out_dir = jdrive.validate_output_dir(
+                        args.out, data["roots"], config.excluded_drives
+                    )
+                    data["outputs"] = jdrive.write_outputs(out_dir, data, top=args.top)
+                if args.json:
+                    _emit_json(data)
+                else:
+                    _print_proposals(data)
+                return (
+                    EXIT_DIFF
+                    if data["summary"]["delete_candidates"]
+                    else EXIT_OK
+                )
+
             options = ScanOptions(
                 min_size=args.min_size,
                 include_zero=args.include_zero,
@@ -465,7 +949,17 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n中断しました。", file=sys.stderr)
         return 130
-    except (ConfigError, BackupError, FingerprintError, ManifestError, DedupError) as exc:
+    except (
+        ConfigError,
+        BackupError,
+        FingerprintError,
+        ManifestError,
+        DedupError,
+        jdrive.ProposalError,
+        InventoryError,
+        HistoryError,
+        ValueError,
+    ) as exc:
         return _handle_error(args, str(exc))
     except Exception as exc:  # noqa: BLE001 - last-resort CLI guard
         return _handle_error(args, f"予期しないエラー: {exc}")
