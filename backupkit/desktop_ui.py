@@ -666,7 +666,7 @@ class BackupkitApp:
         self.dedup_btn.grid(row=0, column=0, sticky="w")
         self.dedup_note = ttk.Label(
             head,
-            text="削除は未実装です。このタブは一覧表示だけを行い、ファイルを変更しません。",
+            text="削除は CLI の dedup delete（承認ファイル必須）のみ。このタブは一覧表示だけで、ファイルを変更しません。",
             style="Muted.TLabel",
             wraplength=self._px(70),
             justify="left",

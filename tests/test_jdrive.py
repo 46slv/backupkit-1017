@@ -83,7 +83,8 @@ class GroupingTests(unittest.TestCase):
             sum(1 for row in rows if row["action"] == "DELETE_CANDIDATE"), 3
         )
         self.assertEqual(plan["summary"]["dup_bytes"], 3 * 2_000)
-        self.assertFalse(plan["safety"]["delete_implemented"])
+        self.assertTrue(plan["safety"]["delete_implemented"])
+        self.assertFalse(plan["safety"]["delete_enabled"])
         self.assertEqual(plan["safety"]["write_operations"], [])
 
     def test_folder_grouping_uses_cumulative_size(self) -> None:
@@ -233,7 +234,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload["mode"], "propose")
         self.assertEqual(payload["summary"]["file_groups"], 1)
         self.assertEqual(payload["summary"]["safe_to_delete"], 1)
-        self.assertFalse(payload["safety"]["delete_implemented"])
+        self.assertTrue(payload["safety"]["delete_implemented"])
+        self.assertFalse(payload["safety"]["delete_enabled"])
 
     def test_propose_writes_only_with_out(self) -> None:
         case = make_case("cli-out")
@@ -269,7 +271,8 @@ class NoDeletionPathTests(unittest.TestCase):
         self.assertEqual(forbidden.findall(source), [])
         for pattern in ("def delete", "def remove", "def purge"):
             self.assertNotIn(pattern, source)
-        self.assertIn('"delete_implemented": False', source)
+        self.assertIn('"delete_implemented": True', source)
+        self.assertIn('"delete_enabled": False', source)
 
 
 if __name__ == "__main__":

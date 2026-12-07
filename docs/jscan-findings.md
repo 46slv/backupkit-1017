@@ -89,4 +89,4 @@
 | Cam_Backup / MediaFiles / Cache / スナップショット / zip / カメラ素材 | `kind` として分類し、keeper 優先順位に反映 |
 | 0 バイト・システムファイルはノイズ | 既定で除外（`--include-zero` で 0 バイトのみ含められる） |
 | キャッシュはグループ数が多く容量効果が小さい | `--exclude-cache` で分離可能 |
-| 削除は所有者判断 | 削除機能は未実装。設計は `docs/dedup-safety.md` |
+| 削除は所有者判断 | `dedup delete`（承認ファイル + 再ハッシュ）で実装。設計は `docs/dedup-safety.md` |

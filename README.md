@@ -8,16 +8,17 @@
 - Web UI: 従来版を `webui` サブコマンドとして残置（`http.server`、127.0.0.1 のみ）
 - コピー: Windows 標準の `robocopy /E /Z`（`shell=False`）
 - 既定の保存先: `J:\`（副: `E:\Ex-Cam`）
-- `C:` と `S:` は常に除外。削除・世代削除は行いません
-- 重複検出: `dedup scan`（同名+同サイズ → SHA-256 → 1 本残しの候補。**削除は未実装**）
-- 重複提案: `dedup propose`（j-drive-dedup スキルの KEEP/DELETE_CANDIDATE 提案。
-  `--verify` でフルハッシュ検証。**削除は未実装**）
+- `C:` と `S:` は常に除外
+- 重複検出: `dedup scan`（同名+同サイズ → SHA-256 → 1 本残しの候補）
+- 重複提案: `dedup propose`（j-drive-dedup スキルの KEEP/DELETE_CANDIDATE 提案）
+- 重複削除: `dedup delete`（**承認ファイル + 実行直前の再ハッシュ + 削除ログ**。
+  直接削除・都度確認のみ。全自動なし）
 - メタデータ振り分け: `sort plan`（Exif/コンテナ/ファイル名から撮影日・カメラ別の案。
-  **移動は未実装**）
+  **移動はしない**）
 - 常駐用の事前記録と軽量履歴: `inventory` / `history`（起動時の再スキャン不要）
 
 ```
-backupkit 1.2.0 / 1017
+backupkit 1.3.0 / 1017
 ```
 
 「1017」は OpenCode-Go / DeepSeek V4.1 Flash 1017 系列の作業識別子です。マニフェストと UI に記録されます。
@@ -87,16 +88,22 @@ python -m backupkit ui
 # 7) 従来の Web UI（任意。127.0.0.1 のみ）
 python -m backupkit webui
 
-# 8) 重複検出（読み取りのみ。削除は未実装なので --dry-run が必須）
+# 8) 重複検出（読み取りのみ。--dry-run が必須）
 python -m backupkit dedup scan --root "J:\0802-0807" --dry-run --json
 
-# 9) 重複の KEEP / DELETE_CANDIDATE 提案（j-drive-dedup 移植。削除は未実装）
+# 9) 重複の KEEP / DELETE_CANDIDATE 提案（j-drive-dedup 移植）
 python -m backupkit dedup propose --root "J:\0802-0807" --dry-run --verify --json
 
-# 10) 撮影日・カメラ別の振り分け案（移動しない）
+# 10) 承認済み候補の削除プレビュー（何も削除しません）
+python -m backupkit dedup delete --plan plan.json --approval approval.json --dry-run
+
+# 11) 承認済み候補の直接削除（承認ファイル + 確認語 + 再ハッシュ）
+python -m backupkit dedup delete --plan plan.json --approval approval.json --execute --confirm DELETE-APPROVED
+
+# 12) 撮影日・カメラ別の振り分け案（移動しない）
 python -m backupkit sort plan --root "J:\0802-0807" --dry-run --json
 
-# 11) 常駐用の事前記録と変更履歴（対象は読み取りのみ）
+# 13) 常駐用の事前記録と変更履歴（対象は読み取りのみ）
 python -m backupkit inventory update --root "J:\0802-0807" --trigger manual
 python -m backupkit inventory status --interval-hours 24
 python -m backupkit history show --limit 10
@@ -295,16 +302,17 @@ python -m backupkit webui
 - `shell=False`。robocopy は argv 配列で起動
 - `robocopy /E /Z`。`/MIR`・`/PURGE`・`/MOV`・`/DEL` は設定でも禁止
 - backupkit 自身はファイル削除・世代削除・ごみ箱移動をしない
-- 重複検出（`dedup`）は読み取り専用。`--dry-run` 必須で、削除・移動・リネームの
-  実行経路を持たない（設計は `docs/dedup-safety.md`）
-- 重複判定に同名＋同サイズだけを使わない。フル SHA-256 一致だけを削除候補にする
+- 重複検出（`dedup scan` / `dedup propose`）は読み取り専用。`--dry-run` 必須
+- 削除は `dedup delete` のみ。承認ファイルにパスを明示列挙し、`--execute` と
+  `--confirm DELETE-APPROVED` が必要。実行直前に対象と KEEP を再ハッシュし、
+  一致しないものは削除しない。C:/S:・システムファイル・KEEP・plan 外のパスは拒否
+- 削除ログ（日時・パス・ハッシュ・承認者）を `<repo>/.state/delete-logs/` に残す
+- 重複判定に同名＋同サイズだけを使わない。フル SHA-256 一致だけを削除対象にする
 - 末尾ゼロ埋め（未完コピー）は削除候補にせず「要確認」として表示する
-- `dedup propose` の出力（提案 CSV/MD）は `--out` を明示した時だけ書く。
-  C:/S: と走査対象の中は拒否する
 - `sort plan` はメタデータを読むだけで移動・リネーム・コピーをしない
 - `inventory` / `history` は対象フォルダを読み取り専用で扱い、記録は状態
   ディレクトリ（既定 `<repo>/.state`）へだけ書く。C:/S: と走査対象の中は拒否
-- 削除は所有者の決定（直接削除・都度確認）に沿って設計のみ。実行コードは未実装
+- 全自動削除・スケジューラからの無承認削除は実装しない
 - manifest / state は同一フォルダ内の一時ファイル + `os.replace` で原子的に更新
 - 実コピーは CLI では `--yes`、UI では確認チェックが必要
 - 実コピー前に容量不足の可能性を警告（差分コピーのためブロックはしない）
@@ -335,11 +343,14 @@ python -m unittest discover -s tests -v
   ファイル名の日付・カメラ推定、振り分け案、無変更の確認
 - `InventoryTests` / `HistoryTests` / `CliTests`（`tests/test_inventory.py`）:
   事前記録・鮮度・状態ディレクトリのガード・差分履歴・O(1) 状態・CLI
+- `PreviewTests` / `ValidationTests` / `ExecuteTests` / `ModuleSafetyTests`
+  （`tests/test_delete.py`）: 承認なし拒否・KEEP 混入拒否・再ハッシュ不一致の見送り・
+  上限停止・直接削除は TEMP フィクスチャのみ・削除ログ・`--dry-run` が
+  `os.remove` を呼ばないこと
 
 実コピーのテストは `backupkit\.tmp\` 配下だけで行い、`J:` / `E:` へはコピーしません。
-重複検出・提案・振り分け・インベントリのテストは OS の TEMP 配下
-（`tempfile.mkdtemp()`）だけで行い、生成物は削除せず残します。
-テスト後の生成物は削除せず残します（既定は無変更）。
+重複検出・提案・削除・振り分け・インベントリのテストは OS の TEMP 配下
+（`tempfile.mkdtemp()`）だけで行い、J:/E: の実データは削除・変更しません。
 
 ---
 
@@ -347,11 +358,9 @@ python -m unittest discover -s tests -v
 
 - 自動起動・常駐・スケジューラ連携（デスクトップ UI は手動起動のまま）
 - デスクトップ UI のウィンドウ位置・サイズ・分割位置の保存（現在は起動ごとに既定配置）
-- **重複ファイルの削除実行（所有者は「直接削除・都度確認」を決定。実装指示の競合が
-  解消するまで未実装。設計は `docs/dedup-safety.md`）**
-- 削除の承認フロー（候補一覧 → パス明示承認 → 再ハッシュ → 削除ログ）の実装
-- 重複検出のハードリンク（同一ファイルの別パス）検出と候補除外
-- 重複検出の中断・再開（現在は毎回フル走査）
+- 削除の承認ファイル署名・複数人承認（現在は `approver` 文字列のみ）
+- 削除の中断・再開（失敗時はログを残して停止する。再開は plan を作り直す）
+- ロック中・読み取り専用属性ファイルの自動リトライ（現在はスキップ/失敗記録）
 - 常駐デーモン本体・fs 監視・履歴ローテーション（記録形式と CLI は実装済み）
 - メタデータ振り分けの実行（移動・リネームは未実装。案の提示のみ）
 - HEIC の Exif 読み取り（現在はファイル名 → mtime にフォールバック）
@@ -375,6 +384,7 @@ backupkit/
 │  ├─ dedup.py        重複検出（同名+同サイズ → SHA-256 → 1 本残し。読み取り専用）
 │  ├─ scoring.py      残す1本のスコア（j-drive-dedup の重み）
 │  ├─ jdrive.py       j-drive-dedup 移植（2 パス分類・提案 CSV/MD・検証）
+│  ├─ delete.py       承認ゲート付きの直接削除（再ハッシュ・削除ログ）
 │  ├─ media.py        Exif/コンテナ/ファイル名による撮影日・カメラ推定と振り分け案
 │  ├─ inventory.py    常駐用の事前記録（状態ディレクトリ・トリガー・鮮度）
 │  ├─ history.py      軽量な変更履歴（追記 JSONL + O(1) 状態）
@@ -385,7 +395,7 @@ backupkit/
 │  ├─ ui.py           ローカル Web サーバー（webui）
 │  └─ web/            index.html / style.css / app.js
 ├─ docs/
-│  ├─ dedup-safety.md        直接削除・都度確認の安全設計（削除は未実装）
+│  ├─ dedup-safety.md        直接削除・都度確認の安全設計（実装済み）
 │  ├─ jdrive-port.md         j-drive-dedup スキルの移植記録
 │  ├─ jscan-findings.md      J:\ 重複調査の読み取り整理
 │  ├─ metadata-sort.md       撮影日・カメラ別の振り分け設計
@@ -394,6 +404,7 @@ backupkit/
 ├─ tests/test_core.py
 ├─ tests/test_dedup.py
 ├─ tests/test_jdrive.py
+├─ tests/test_delete.py
 ├─ tests/test_media.py
 ├─ tests/test_inventory.py
 ├─ tests/test_desktop_ui.py
@@ -418,7 +429,7 @@ backupkit/
 
 J:\ の重複調査（26,465 グループ / 62,101 ファイル / 余分 1.76 TiB）で分かった
 「同名＋同サイズは内容同一の保証にならない」という結果を受けた機能です。
-**検出だけを実装し、削除は実装していません。**
+**検出・提案を実装し、削除は `dedup delete`（承認ファイル必須）に分離しています。**
 
 ### パイプライン
 
@@ -468,7 +479,7 @@ python -m backupkit dedup scan --root "J:\mona_imboid_251121" --dry-run --exclud
 | オプション | 意味 |
 | --- | --- |
 | `--root PATH` | 走査対象（複数可）。C: / S: は拒否 |
-| `--dry-run` | **必須**。無い場合はエラー（削除は未実装） |
+| `--dry-run` | **必須**。このコマンドは削除しません |
 | `--json` | JSON のみを stdout に出力 |
 | `--min-size BYTES` | 対象にする最小サイズ（既定 0） |
 | `--include-zero` | 0 バイトも対象（既定は除外） |
@@ -492,7 +503,8 @@ summary     : files_seen / files_skipped / groups_metadata / groups /
 groups[]    : id / name / size / copies / kind / status / review_required /
               hash_mismatch / keeper / keepers / candidates / reclaim_bytes /
               subgroups / members
-safety      : delete_implemented=false / delete_enabled=false / dry_run_only=true /
+safety      : delete_implemented=true / delete_command=dedup delete /
+              delete_enabled=false / dry_run_only=true /
               requires_full_hash=true / requires_owner_approval=true /
               write_operations=[] / policy_doc=docs/dedup-safety.md
 warnings[]  : 判定の限界・ゼロ埋め・C:/S: 除外などの注意
@@ -527,22 +539,41 @@ J:\ の調査結果の詳細（数値・抜き取り検証・7 パターン）�
 
 ---
 
-## 15. 削除の安全設計（直接削除・都度確認 / 実行は未実装）
+## 15. 削除（直接削除・都度確認 / `dedup delete`）
 
 所有者の決定: **直接削除（ごみ箱経由なし）・都度確認（候補一覧 → 承認 → 承認分のみ
-実行）・全自動なし**。ただし削除実行の実装指示と「承認フロー待ちで削除経路を
-作らない」指示が併存しているため、**実行コードは存在しません**
-（`safety.delete_implemented=false`）。設計の全文は
-[`docs/dedup-safety.md`](docs/dedup-safety.md) にあります。要点:
+実行）・全自動なし**。`dedup delete` として実装済みです。設計と運用の全文は
+[`docs/dedup-safety.md`](docs/dedup-safety.md) にあります。
 
-- フル SHA-256 一致だけを削除候補にする。同名＋同サイズは根拠にしない
-- keeper は「末尾ゼロ埋めなし」を必須とし、削除直前にサイズ・mtime・ハッシュを再検証
+### 承認フロー
+
+```powershell
+# 1) 証拠付きの plan を作る（フルハッシュ必須）
+python -m backupkit dedup scan --root "J:\0802-0807" --dry-run --json > plan.json
+
+# 2) 承認ファイル（パスを明示列挙。ワイルドカード不可）
+#    {"schema":"backupkit.dedup-approval/v1","approver":"owner",
+#     "paths":["J:\\..."],"plan_sha256":"sha256:..."}
+
+# 3) プレビュー（再ハッシュするが削除しない）
+python -m backupkit dedup delete --plan plan.json --approval approval.json --dry-run
+
+# 4) 実行（再ハッシュ + KEEP 健全性確認 + 削除ログ）
+python -m backupkit dedup delete --plan plan.json --approval approval.json `
+  --execute --confirm DELETE-APPROVED
+```
+
+- 削除対象は **承認ファイルに列挙されたパスだけ**。plan の候補外・KEEP・
+  ワイルドカード・重複パスは全体中止
+- 実行直前に対象と KEEP を再ハッシュし、`hash_changed_since_plan` /
+  `keeper_hash_changed_since_plan` / `hardlink_to_keeper` などは見送り
 - `C:` / `S:`、`$RECYCLE.BIN`、`System Volume Information`、システムメタデータ、
-  シンボリックリンク / ジャンクション、Resolve 取込メディアは常に対象外
-- 「都度確認」の定義: パス・サイズ・ハッシュ一致の証拠・空き確保量を提示し、
-  所有者が承認した分だけ実行する。承認はパスを明示する（一括承認は不可）
-- 誤削除時は削除ログ → backupkit 保存先 → 旧ドライブ/別コピー → 復旧ツールの順で復元
-- 1 回の実行上限、変更検出時の中止、ハードリンク除外、失敗の非 0 終了を必須要件とする
+  plan の対象外パスは拒否
+- 1 回の上限は既定 **1,000 ファイル / 100 GiB**（`--max-files` / `--max-bytes`）
+- 削除ログ: `<repo>/.state/delete-logs/delete-log-<run-id>.json` と
+  `delete-summary-<run-id>.md`（日時・パス・ハッシュ・keeper・承認者・結果）
+- 終了コード: `0` 削除成功 / `2` `--dry-run` で削除予定あり / `1` 見送り・失敗
+- UI には削除ボタンを置かない（承認は CLI の明示操作のみ）
 
 ---
 

@@ -15,7 +15,8 @@ Output formats follow the skill: `keep_delete_proposals.csv`, `proposals.md`,
 `verification.csv`.
 
 This module never deletes, moves, renames, or writes to the scanned roots.
-Output files are written only to an explicit `--out` directory.
+Output files are written only to an explicit `--out` directory. Deletion is a
+separate, approval-gated command (`backupctl dedup delete`).
 """
 
 from __future__ import annotations
@@ -697,7 +698,7 @@ def _render_report_md(payload: dict[str, Any], top: int) -> str:
         "- 本ツールは削除スクリプトを含まない。出力は提案 CSV / Markdown / 検証データのみ。",
         "- 実行には、対象パスを明示した承認が必要。ワイルドカード一括削除は行わない。",
         "- **同名＋同サイズは内容一致の保証ではない。** 実行前にフル SHA-256 照合が必要。",
-        "- 削除機能そのものは未実装（設計: `docs/dedup-safety.md`）。",
+        "- 削除は `dedup delete`（承認ファイル + 実行直前の再ハッシュ）のみが行う。",
     ]
     return "\n".join(lines) + "\n"
 
@@ -793,7 +794,8 @@ def plan_proposals(
         "dir_groups": proposal["dir_groups"],
         "verification": proposal.get("verification", {"executed": False}),
         "safety": {
-            "delete_implemented": False,
+            "delete_implemented": True,
+            "delete_command": "backupctl dedup delete",
             "delete_enabled": False,
             "dry_run_only": True,
             "requires_full_hash": True,
@@ -805,7 +807,7 @@ def plan_proposals(
         "warnings": list(warnings)
         + [
             "同名＋同サイズは内容一致の保証ではありません。削除にはフルハッシュ一致と所有者の承認が必要です。",
-            "削除・移動・リネームは実行していません（削除機能は未実装）。",
+            "このコマンドは削除しません。削除は `dedup delete`（承認ファイル必須）だけが行います。",
         ],
         "elapsed_sec": round(time.monotonic() - started, 3),
     }

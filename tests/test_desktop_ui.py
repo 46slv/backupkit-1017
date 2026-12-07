@@ -226,5 +226,5 @@ class DedupViewTests(unittest.TestCase):
 
         source = Path(desktop_ui.__file__).read_text(encoding="utf-8")
         self.assertIn("重複を検出（表示のみ）", source)
-        self.assertIn("削除は未実装です", source)
+        self.assertIn("このタブは一覧表示だけで、ファイルを変更しません", source)
         self.assertNotRegex(source, r"Button\([^)]*削除")

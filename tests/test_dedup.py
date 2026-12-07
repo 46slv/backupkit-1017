@@ -54,7 +54,7 @@ class GroupingAndKeeperTests(unittest.TestCase):
         plan = run_plan([case])
         self.assertEqual(plan["command"], "dedup")
         self.assertTrue(plan["dry_run"])
-        self.assertFalse(plan["safety"]["delete_implemented"])
+        self.assertTrue(plan["safety"]["delete_implemented"])
         self.assertFalse(plan["safety"]["delete_enabled"])
         self.assertEqual(plan["summary"]["candidate_files"], 2)
         self.assertEqual(plan["summary"]["candidate_bytes"], 2 * len(data))
@@ -300,7 +300,7 @@ class CliTests(unittest.TestCase):
         payload = json.loads(out)
         self.assertTrue(payload["dry_run"])
         self.assertEqual(payload["summary"]["candidate_files"], 1)
-        self.assertFalse(payload["safety"]["delete_implemented"])
+        self.assertTrue(payload["safety"]["delete_implemented"])
         self.assertEqual(payload["safety"]["write_operations"], [])
         self.assertEqual(payload["hash"]["algorithm"], "sha256")
 

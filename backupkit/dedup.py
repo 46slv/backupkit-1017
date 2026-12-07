@@ -17,9 +17,8 @@ content (unfinished copies with a zero-filled tail). This module therefore
 never treats name+size as evidence of equality.
 
 SAFETY: this module never deletes, moves, renames, or writes a file. It opens
-files read-only. There is intentionally no deletion execution path; deletion
-stays unimplemented until the owner approves the design in
-`docs/dedup-safety.md`.
+files read-only. Deletion is a separate, approval-gated command
+(`backupctl dedup delete`, see `delete.py` and `docs/dedup-safety.md`).
 """
 
 from __future__ import annotations
@@ -849,7 +848,7 @@ def plan_dedup(
         "同名・同サイズは内容同一の保証ではありません。削除候補はフルハッシュ一致だけから作っています。"
     )
     warnings.append(
-        "削除は実装していません。このコマンドは検出のみで、対象へは書き込みません（--dry-run 必須）。"
+        "このコマンドは削除しません。削除は `dedup delete`（承認ファイル必須・フルハッシュ再検証）だけが行います。"
     )
     warnings.append("C: と S: は常に対象外です。シンボリックリンク / ジャンクションは追跡しません。")
     if options.exclude_cache:
@@ -894,7 +893,8 @@ def plan_dedup(
         "summary": summary,
         "groups": groups,
         "safety": {
-            "delete_implemented": False,
+            "delete_implemented": True,
+            "delete_command": "backupctl dedup delete",
             "delete_enabled": False,
             "dry_run_only": True,
             "requires_full_hash": True,

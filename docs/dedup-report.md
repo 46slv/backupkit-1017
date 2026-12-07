@@ -2,8 +2,10 @@
 
 > この報告書は **1.1.0 時点**の記録です。1.2.0 で追加した j-drive-dedup 移植
 > （`dedup propose`）、メタデータ振り分け（`sort plan`）、常駐インベントリと
-> 変更履歴（`inventory` / `history`）は README §15〜17 と `docs/jdrive-port.md` /
-> `docs/metadata-sort.md` / `docs/resident-inventory.md` を参照してください。
+> 変更履歴（`inventory` / `history`）、1.3.0 で追加した承認ゲート付き直接削除
+> （`dedup delete`）は README §15〜17 と `docs/jdrive-port.md` /
+> `docs/metadata-sort.md` / `docs/resident-inventory.md` / `docs/dedup-safety.md`
+> を参照してください。
 
 - 作業: backupkit に重複ファイルの自動検出（同名＋同サイズ → フルハッシュ → 1 本残しの
   削除候補提示）を追加し、デスクトップ UI に一覧表示を追加。**削除は実装しない**

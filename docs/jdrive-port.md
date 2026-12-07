@@ -5,8 +5,9 @@
 一切変更していません。移植先は `backupkit/jdrive.py` / `backupkit/scoring.py` と
 `backupctl dedup propose` です。
 
-削除は移植していません。移植元の `90-delete-approved.ps1` に相当する処理は
-backupkit に存在しません（`docs/dedup-safety.md`）。
+削除はスキルから移植していません。移植元の `90-delete-approved.ps1` に相当する
+処理は `backupkit/delete.py` として別途実装しました（承認ファイル + 実行直前の
+再ハッシュ + 削除ログ。`docs/dedup-safety.md`）。
 
 ---
 
@@ -75,7 +76,7 @@ GroupId,Name,SizeBytes,Copies,DupBytes,Action,TopRoot,Path,LastWrite,KeeperPath,
 
 | 項目 | 移植元 | backupkit |
 | --- | --- | --- |
-| 削除スクリプト | `90-delete-approved.ps1` がある | **無い**（削除は未実装） |
+| 削除スクリプト | `90-delete-approved.ps1` がある | 無い（削除は `dedup delete` が承認ゲート付きで実装） |
 | 出力先 | 既定 `%TEMP%\jdrive-dedup` | `--out` を明示した時だけ書く。C:/S: と走査対象の中は拒否 |
 | KEEP の同スコア | 更新日時が古い方 | 古い方 → 短いパス → 辞書順（決定的） |
 | 検証 | `50-spotcheck` は部分ハッシュ | `--verify` は**フル**ハッシュ、`dedup scan` はサンプル→フル 2 段 |
@@ -105,7 +106,8 @@ python -m backupkit dedup propose --root "J:\" --dry-run --no-dirs --exclude-cac
 `summary`（file_groups / keep / delete_candidates / dup_bytes / by_root /
 safe_to_delete / hash_mismatch / hash_error）、`groups`、`proposals`、
 `dir_groups`、`verification`、`by_kind`、`safety`、`warnings` を返す。
-`safety.delete_implemented=false` と `write_operations=[]` を必ず含む。
+`safety.delete_implemented=true`（削除は `dedup delete` に分離）、`delete_enabled=false`、
+`write_operations=[]` を必ず含む。
 
 ---
 

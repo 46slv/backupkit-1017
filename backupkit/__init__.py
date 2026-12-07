@@ -7,6 +7,6 @@ backup produced here can be traced to the tool that wrote it.
 
 from __future__ import annotations
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 APP_NAME = "backupkit"
 IDENTITY = "1017"

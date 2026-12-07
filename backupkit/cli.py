@@ -24,6 +24,8 @@ from .dedup import (
 )
 from . import jdrive
 from . import history, inventory, media
+from . import delete as delete_mod
+from .delete import DeleteError
 from .history import HistoryError
 from .inventory import InventoryError, TRIGGERS as INVENTORY_TRIGGERS
 from .fingerprint import FingerprintError
@@ -165,7 +167,7 @@ def _print_dedup(data: dict[str, Any]) -> None:
     summary = data.get("summary") or {}
     hash_info = data.get("hash") or {}
     print(
-        f"backupkit {__version__} / {IDENTITY} - 重複検出（dry-run のみ / 削除は未実装）"
+        f"backupkit {__version__} / {IDENTITY} - 重複検出（dry-run のみ / 削除は別コマンド）"
     )
     print(f"対象: {', '.join(data.get('roots') or [])}")
     print(
@@ -213,7 +215,7 @@ def _print_dedup(data: dict[str, Any]) -> None:
     for warning in data.get("warnings") or []:
         print(f"注意: {warning}")
     print("")
-    print("削除は実行していません（削除機能は未実装。設計は docs/dedup-safety.md）。")
+    print("このコマンドは削除しません。削除は dedup delete（承認ファイル必須）のみです。")
     print("終了コード: 2（削除候補あり）/ 0（候補なし）")
 
 
@@ -221,7 +223,7 @@ def _print_proposals(data: dict[str, Any]) -> None:
     summary = data.get("summary") or {}
     verification = data.get("verification") or {}
     print(
-        f"backupkit {__version__} / {IDENTITY} - 重複提案（read-only / 提案のみ / 削除は未実装）"
+        f"backupkit {__version__} / {IDENTITY} - 重複提案（read-only / 提案のみ / 削除は delete）"
     )
     print(f"対象: {', '.join(data.get('roots') or [])}")
     print(
@@ -265,7 +267,7 @@ def _print_proposals(data: dict[str, Any]) -> None:
     for path in (data.get("outputs") or {}).values():
         print(f"出力: {path}")
     print("")
-    print("削除・移動・リネームは実行していません（削除機能は未実装。設計は docs/dedup-safety.md）。")
+    print("このコマンドは削除・移動・リネームを実行しません。削除は dedup delete（承認ファイル必須）のみです。")
 
 
 def _print_sort(data: dict[str, Any]) -> None:
@@ -393,6 +395,46 @@ def _print_history(data: dict[str, Any], mode: str) -> None:
         print("履歴がありません。")
 
 
+def _print_delete(data: dict[str, Any]) -> None:
+    print(f"backupkit {__version__} / {IDENTITY} - 重複削除（直接削除 / 承認必須）")
+    print(f"承認者: {data.get('approver')}")
+    if data.get("dry_run"):
+        print("モード: プレビュー（--dry-run）。何も削除していません。")
+        print(f"対象: {data.get('plan_path')}")
+        print(f"承認: {data.get('approval_path')}")
+        print(
+            f"削除予定: {data.get('verified_count', 0):,} ファイル / "
+            f"{_size(data.get('would_free_bytes'))}"
+        )
+        for record in data.get("records") or []:
+            print(f"  削除予定: {record['path']}  {_size(record.get('size'))}")
+            print(f"    hash: {record.get('hash')}  keeper: {record.get('keeper_path')}")
+        for record in data.get("skipped") or []:
+            print(f"  見送り: {record.get('path')}  {record.get('reason')}")
+        print(f"KEEP（残す）: {', '.join(data.get('keepers') or []) or '—'}")
+        print("実行するには --execute --confirm DELETE-APPROVED を指定してください。")
+        return
+    print(f"モード: 実行（run {data.get('run_id')}）")
+    summary = data.get("summary") or {}
+    print(
+        f"削除: {summary.get('deleted', 0):,} / 承認 {summary.get('approved', 0):,} / "
+        f"見送り {summary.get('skipped', 0):,} / 失敗 {summary.get('failed', 0):,}"
+    )
+    print(f"削除バイト: {_size(summary.get('bytes_deleted'))}")
+    free_before = data.get("free_bytes_before")
+    free_after = data.get("free_bytes_after")
+    if free_before is not None and free_after is not None:
+        print(f"空き容量: {_size(free_before)} -> {_size(free_after)}")
+    for path in data.get("deleted") or []:
+        print(f"  削除: {path}")
+    for record in data.get("skipped") or []:
+        print(f"  見送り: {record.get('path')}  {record.get('reason')}")
+    for record in data.get("failed") or []:
+        print(f"  失敗: {record.get('path')}  {record.get('reason')}")
+    print(f"削除ログ: {data.get('log_path')}")
+    print(f"サマリ: {data.get('summary_path')}")
+
+
 def _handle_error(args: argparse.Namespace, message: str) -> int:
     if getattr(args, "json", False):
         _emit_json({"ok": False, "command": getattr(args, "command", None), "error": message})
@@ -420,8 +462,9 @@ def build_parser() -> argparse.ArgumentParser:
         "      inventory status で更新期限を過ぎた記録あり\n"
         "  1 = エラー\n\n"
         "削除・移動について:\n"
-        "  backupkit は削除・移動・リネームを実行しません。dedup は検出と提案のみで、\n"
-        "  削除機能は未実装です（設計: docs/dedup-safety.md）。sort plan も移動しません。\n\n"
+        "  backupkit は移動・リネームを実行しません。削除は `dedup delete` のみで、\n"
+        "  承認ファイル（パス明示列挙）と実行直前の再ハッシュが必要です。\n"
+        "  sort plan は移動しません。\n\n"
         "設定の探索順:\n"
         "  --config PATH > BACKUPKIT_CONFIG > %APPDATA%\\backupkit\\config.json\n"
         "  > ツール同梱の config.json（読むだけで自動作成はしません）\n"
@@ -463,7 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dedup = sub.add_parser(
         "dedup",
-        help="重複検出（同名+同サイズ → フルハッシュ → 削除候補。削除は未実装）",
+        help="重複検出（同名+同サイズ → フルハッシュ → 候補提示）",
         description=(
             "重複ファイルの検出のみを行います。削除・移動・リネームは実装していません。\n"
             "scan は --dry-run が必須で、対象フォルダを読み取り専用で開きます。\n"
@@ -534,7 +577,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dedup_propose = dedup_sub.add_parser(
         "propose",
-        help="j-drive-dedup 形式の KEEP / DELETE_CANDIDATE 提案を作る（削除は未実装）",
+        help="j-drive-dedup 形式の KEEP / DELETE_CANDIDATE 提案を作る",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "j-drive-dedup スキルの 20-group / 40-proposals を移植した提案モードです。\n"
@@ -698,6 +741,58 @@ def build_parser() -> argparse.ArgumentParser:
     p_hist_state = history_sub.add_parser("state", help="現在状態（O(1) インデックス）を表示")
     p_hist_state.add_argument("--state-dir", metavar="PATH", default=None)
     p_hist_state.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+
+    p_dedup_delete = dedup_sub.add_parser(
+        "delete",
+        help="承認ファイルに列挙された候補を直接削除（--dry-run でプレビュー）",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "所有者が承認したパスだけを直接削除します（ごみ箱は使いません）。\n"
+            "承認ファイル（backupkit.dedup-approval/v1）にパスを明示列挙してください。\n"
+            "実行直前に対象と KEEP を再ハッシュし、一致しないものは削除しません。\n"
+            "C:/S:・システムファイル・KEEP・plan 外のパスは拒否します。"
+        ),
+        epilog=(
+            "終了コード:\n"
+            "  0 = 削除なし / すべて削除成功\n"
+            "  2 = --dry-run で削除予定あり（何も削除していません）\n"
+            "  1 = エラー / 見送りまたは失敗あり\n"
+        ),
+    )
+    p_dedup_delete.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
+    p_dedup_delete.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+    p_dedup_delete.add_argument(
+        "--plan", metavar="PATH", required=True,
+        help="dedup scan /dedup propose --verify の JSON 出力（フルハッシュ付き）",
+    )
+    p_dedup_delete.add_argument(
+        "--approval", metavar="PATH", required=True,
+        help="承認ファイル JSON（paths に削除対象を明示列挙）",
+    )
+    delete_mode = p_dedup_delete.add_mutually_exclusive_group(required=True)
+    delete_mode.add_argument(
+        "--dry-run", action="store_true",
+        help="プレビュー。再ハッシュして対象・確保量・証拠を表示するが削除しない",
+    )
+    delete_mode.add_argument(
+        "--execute", action="store_true", help="実際に削除する（--confirm が必要）",
+    )
+    p_dedup_delete.add_argument(
+        "--confirm", metavar="WORD", default="",
+        help="実行時の安全装置。DELETE-APPROVED を指定",
+    )
+    p_dedup_delete.add_argument(
+        "--log-dir", metavar="DIR", default=None,
+        help="削除ログの出力先（既定 <repo>/.state/delete-logs）",
+    )
+    p_dedup_delete.add_argument(
+        "--max-files", type=int, default=delete_mod.DEFAULT_MAX_FILES, metavar="N",
+        help=f"1回に削除する上限ファイル数（既定 {delete_mod.DEFAULT_MAX_FILES}）",
+    )
+    p_dedup_delete.add_argument(
+        "--max-bytes", type=int, default=delete_mod.DEFAULT_MAX_BYTES, metavar="BYTES",
+        help=f"1回に削除する上限バイト数（既定 {delete_mod.DEFAULT_MAX_BYTES}）",
+    )
 
     p_webui = sub.add_parser("webui", help="従来のローカル Web UI（127.0.0.1 のみ）を起動")
     p_webui.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
@@ -871,8 +966,25 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"unknown history mode: {args.history_mode}")
 
         if args.command == "dedup":
-            if args.dedup_mode not in ("scan", "propose"):
+            if args.dedup_mode not in ("scan", "propose", "delete"):
                 parser.error(f"unknown dedup mode: {args.dedup_mode}")
+            if args.dedup_mode == "delete":
+                result = delete_mod.run_delete(
+                    args.plan,
+                    args.approval,
+                    dry_run=args.dry_run,
+                    execute=args.execute,
+                    confirm=args.confirm,
+                    log_dir=args.log_dir,
+                    excluded_drives=config.excluded_drives,
+                    max_files=args.max_files,
+                    max_bytes=args.max_bytes,
+                )
+                if args.json:
+                    _emit_json(result)
+                else:
+                    _print_delete(result)
+                return int(result.get("exit_code", EXIT_ERROR))
             if not args.dry_run:
                 raise DedupError(
                     "削除の実行は実装していません。`dedup scan|propose --dry-run` で検出のみ行ってください。"
@@ -956,6 +1068,7 @@ def main(argv: list[str] | None = None) -> int:
         ManifestError,
         DedupError,
         jdrive.ProposalError,
+        DeleteError,
         InventoryError,
         HistoryError,
         ValueError,
