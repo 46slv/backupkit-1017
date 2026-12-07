@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import tempfile
+import threading
 import unittest
 import uuid
 from dataclasses import replace
@@ -8,7 +10,11 @@ from pathlib import Path
 
 from backupkit.config import ConfigError, load_config
 from backupkit.drives import Volume
-from backupkit.fingerprint import compute_fingerprint, fingerprint_key
+from backupkit.fingerprint import (
+    FingerprintError,
+    compute_fingerprint,
+    fingerprint_key,
+)
 from backupkit.manifest import (
     backup_dir,
     build_manifest,
@@ -26,8 +32,7 @@ from backupkit.planner import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROJECT_CONFIG = PROJECT_ROOT / "config.json"
-TEST_ROOT = PROJECT_ROOT / ".tmp" / "tests"
-TEST_ROOT.mkdir(parents=True, exist_ok=True)
+TEST_ROOT = Path(tempfile.mkdtemp(prefix="backupkit-core-tests-"))
 
 
 def make_dir(name: str) -> Path:
@@ -91,6 +96,44 @@ class FingerprintTests(unittest.TestCase):
         fp = compute_fingerprint(fake_volume(base), [base, child])
         self.assertEqual(fp.file_count, 1)
         self.assertEqual(len(fp.scopes), 1)
+
+
+class FingerprintWalkerTests(unittest.TestCase):
+    def test_scandir_walker_handles_nested_excluded_zero_and_links(self) -> None:
+        base = make_dir("fingerprint-walk")
+        outside = make_dir("fingerprint-walk-outside")
+        (base / "a" / "nested").mkdir(parents=True)
+        (base / "a" / "nested" / "keep.bin").write_bytes(b"x" * 10)
+        (base / "a" / "empty.bin").write_bytes(b"")
+        excluded_dir = base / "System Volume Information"
+        excluded_dir.mkdir()
+        (excluded_dir / "junk.bin").write_bytes(b"junk")
+        secret = outside / "secret.bin"
+        secret.write_bytes(b"secret")
+
+        try:
+            os.symlink(outside, base / "outside-link", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pass
+        try:
+            os.symlink(secret, base / "a" / "outside-file-link")
+        except (OSError, NotImplementedError):
+            pass
+
+        fp = compute_fingerprint(fake_volume(base), [base])
+        self.assertEqual(fp.file_count, 2)  # keep.bin + empty.bin
+        self.assertEqual(fp.source_bytes, 10)
+        self.assertEqual(fp.scopes[0].file_count, 2)
+
+    def test_compute_fingerprint_observes_cancel_event(self) -> None:
+        base = make_dir("fingerprint-cancel")
+        (base / "x.bin").write_bytes(b"x")
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(FingerprintError):
+            compute_fingerprint(
+                fake_volume(base), [base], cancel=cancel
+            )
 
 
 class ManifestTests(unittest.TestCase):

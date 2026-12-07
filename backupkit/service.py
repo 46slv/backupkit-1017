@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .config import Config
 from . import dedup
@@ -36,6 +37,8 @@ def scan(
     fingerprint: bool = False,
     drive: str | None = None,
     sources: Iterable[str] | None = None,
+    cancel: threading.Event | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Quick volume scan; optionally compute one exact fingerprint/status."""
     volumes = enumerate_volumes(config.excluded_drives)
@@ -60,7 +63,10 @@ def scan(
         )
         if fingerprint:
             selected_fp = compute_fingerprint(
-                selected.volume, [str(p) for p in selected.folders]
+                selected.volume,
+                [str(p) for p in selected.folders],
+                progress=progress,
+                cancel=cancel,
             )
 
     camera_by_letter = {}
@@ -138,6 +144,8 @@ def make_plan(
     dest: str | None = None,
     drive: str | None = None,
     sources: Iterable[str] | None = None,
+    cancel: threading.Event | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ):
     volumes = enumerate_volumes(config.excluded_drives)
     dest_root = resolve_destination(config, dest)
@@ -149,7 +157,13 @@ def make_plan(
         sources=sources,
         avoid_drives=avoid,
     )
-    return build_plan(selection, dest_root, config)
+    return build_plan(
+        selection,
+        dest_root,
+        config,
+        cancel=cancel,
+        progress=progress,
+    )
 
 
 def run(
@@ -159,11 +173,25 @@ def run(
     sources: Iterable[str] | None = None,
     dry_run: bool = False,
     confirm: bool = False,
+    cancel: threading.Event | None = None,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, Any]:
-    plan = make_plan(config, dest=dest, drive=drive, sources=sources)
+    plan = make_plan(
+        config,
+        dest=dest,
+        drive=drive,
+        sources=sources,
+        cancel=cancel,
+    )
     if not dry_run and not confirm:
         raise BackupError("実コピーには confirm（--yes）が必要です。")
-    result = run_plan(plan, config, dry_run=dry_run)
+    result = run_plan(
+        plan,
+        config,
+        dry_run=dry_run,
+        cancel=cancel,
+        progress=progress,
+    )
     if "plan" not in result:
         result["plan"] = plan.to_dict(config)
     return result
@@ -174,6 +202,7 @@ def dedup_scan(
     roots: Iterable[str],
     options: dedup.ScanOptions | None = None,
     progress: dedup.Progress | None = None,
+    cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Read-only duplicate detection shared by the CLI and the desktop UI.
 
@@ -184,4 +213,5 @@ def dedup_scan(
         options,
         excluded_drives=config.excluded_drives,
         progress=progress,
+        cancel=cancel,
     )

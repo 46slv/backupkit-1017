@@ -566,13 +566,20 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="BYTES",
-        help="高速判定で各端から読むバイト数（既定 65536）",
+        help="高速判定で先頭・中間・末尾から読むバイト数（既定 65536）",
     )
     p_dedup_scan.add_argument(
         "--max-groups", type=int, default=None, metavar="N", help="解析するグループ数の上限"
     )
     p_dedup_scan.add_argument(
         "--max-files", type=int, default=None, metavar="N", help="走査するファイル数の上限"
+    )
+    p_dedup_scan.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        metavar="N",
+        help="ハッシュ並列数（0=自動、1=直列。既定 0）",
     )
 
     p_dedup_propose = dedup_sub.add_parser(
@@ -640,6 +647,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dedup_propose.add_argument(
         "--max-files", type=int, default=None, metavar="N", help="走査するファイル数の上限"
+    )
+    p_dedup_propose.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        metavar="N",
+        help="検証ハッシュの並列数（0=自動、1=直列。既定 0）",
     )
 
     p_sort = sub.add_parser(
@@ -1000,6 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
                     top=args.top,
                     verify=args.verify,
                     algorithm=args.algorithm,
+                    workers=args.workers,
                 )
                 data = jdrive.plan_proposals(
                     args.root, options, excluded_drives=config.excluded_drives
@@ -1032,6 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 max_groups=args.max_groups,
                 max_files=args.max_files,
+                workers=args.workers,
             )
             data = service.dedup_scan(config, args.root, options=options)
             if args.json:

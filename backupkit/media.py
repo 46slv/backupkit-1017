@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import re
 import struct
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -452,6 +453,7 @@ def build_sort_plan(
     options: SortOptions | None = None,
     excluded_drives: Iterable[str] = ("C", "S"),
     progress: Progress | None = None,
+    cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Read metadata and propose a folder layout. Nothing is moved."""
     options = options or SortOptions()
@@ -463,10 +465,14 @@ def build_sort_plan(
         full_hash=False,
         max_files=options.max_files,
     )
-    entries, skipped, warnings = dedup.scan_tree(normalized, scan_options, progress)
+    entries, skipped, warnings = dedup.scan_tree(
+        normalized, scan_options, progress, cancel=cancel
+    )
 
     infos: list[MediaInfo] = []
     for index, entry in enumerate(entries):
+        if cancel is not None and cancel.is_set():
+            raise dedup.CancelledError("キャンセルされました。")
         info = read_metadata(
             entry.path, entry.size, entry.mtime_ns, read=options.read_metadata
         )
@@ -545,3 +551,30 @@ def build_sort_plan(
         ],
         "elapsed_sec": round(time.monotonic() - started, 3),
     }
+
+
+def plan_sort(
+    roots: Iterable[str | os.PathLike[str]],
+    by: str = "date-camera",
+    read_metadata: bool = True,
+    excluded_drives: Iterable[str] = ("C", "S"),
+    progress: Progress | None = None,
+    cancel: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Convenience wrapper for the read-only sort preview.
+
+    The desktop UI uses ``date-camera`` as its combined-axis label; the
+    planner's canonical name for that axis is ``both``.  Nothing is moved,
+    renamed, or copied here.
+    """
+    canonical = {"date-camera": "both", "both": "both", "date": "date", "camera": "camera"}
+    if by not in canonical:
+        raise ValueError("by は date-camera / date / camera のいずれかです。")
+    options = SortOptions(by=canonical[by], read_metadata=read_metadata)
+    return build_sort_plan(
+        roots,
+        options,
+        excluded_drives=excluded_drives,
+        progress=progress,
+        cancel=cancel,
+    )

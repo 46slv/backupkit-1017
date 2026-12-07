@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .config import Config
 from .drives import CameraInfo, Volume, detect_camera
@@ -372,10 +373,14 @@ def build_plan(
     selection: SourceSelection,
     dest_root: Path,
     config: Config,
+    cancel: threading.Event | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> Plan:
     volume = selection.volume
     folders = [str(p) for p in selection.folders]
-    fingerprint = compute_fingerprint(volume, folders)
+    fingerprint = compute_fingerprint(
+        volume, folders, progress=progress, cancel=cancel
+    )
     dest_dir = backup_dir(dest_root, volume, config.destination_subdir)
     status = judge_status(dest_dir, fingerprint)
 
@@ -447,8 +452,15 @@ def _tail(text: str, limit: int = 4000) -> str:
     return "...\n" + text[-limit:]
 
 
-def execute_plan(plan: Plan, config: Config) -> dict[str, Any]:
+def execute_plan(
+    plan: Plan,
+    config: Config,
+    cancel: threading.Event | None = None,
+    progress: Callable[[str, int, int], None] | None = None,
+) -> dict[str, Any]:
     """Run robocopy for a plan. No file is ever deleted by backupkit."""
+    if cancel is not None and cancel.is_set():
+        raise BackupError("キャンセルされました。")
     if plan.action == "skip":
         return {
             "ok": True,
@@ -479,6 +491,10 @@ def execute_plan(plan: Plan, config: Config) -> dict[str, Any]:
     runs: list[dict[str, Any]] = []
     try:
         for index, item in enumerate(plan.items):
+            if cancel is not None and cancel.is_set():
+                raise BackupError("キャンセルされました。")
+            if progress is not None:
+                progress("copy", index, len(plan.items))
             log_path = log_dir / f"robocopy-{index + 1:02d}.log"
             command = build_command(item.source, item.target, config, log_path)
             completed = subprocess.run(
@@ -501,6 +517,8 @@ def execute_plan(plan: Plan, config: Config) -> dict[str, Any]:
                     "stderr_tail": _tail(completed.stderr or ""),
                 }
             )
+            if progress is not None:
+                progress("copy", index + 1, len(plan.items))
             if completed.returncode >= 8:
                 break
     except Exception as exc:  # noqa: BLE001 - surfaced to CLI/UI as a job error
@@ -562,8 +580,12 @@ def run_plan(
     plan: Plan,
     config: Config,
     dry_run: bool = False,
+    cancel: threading.Event | None = None,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, Any]:
     if dry_run:
+        if cancel is not None and cancel.is_set():
+            raise BackupError("キャンセルされました。")
         commands = plan.commands(config)
         return {
             "ok": True,
@@ -575,4 +597,4 @@ def run_plan(
             "would_copy": plan.action != "skip",
             "plan": plan.to_dict(config),
         }
-    return execute_plan(plan, config)
+    return execute_plan(plan, config, cancel=cancel, progress=progress)

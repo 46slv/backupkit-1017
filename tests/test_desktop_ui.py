@@ -6,6 +6,7 @@ exercised, so they run in headless test environments too.
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -15,18 +16,23 @@ try:  # tkinter is a stdlib module on Windows/macOS, but absent in some Linux bu
     from backupkit.desktop_ui import (
         REASON_JA,
         BackupkitApp,
+        capacity_metrics,
         dedup_group_columns,
         dedup_member_columns,
         dedup_scope_text,
         dedup_summary_text,
+        filter_dedup_groups,
         fmt_bytes,
         fmt_count,
         fmt_date,
         fmt_gb,
+        load_ui_state,
         mask_serial,
         plan_summary,
         quote_command,
         safe_status,
+        save_ui_state,
+        sort_group_rows,
         translate_reason,
         volume_columns,
     )
@@ -227,4 +233,156 @@ class DedupViewTests(unittest.TestCase):
         source = Path(desktop_ui.__file__).read_text(encoding="utf-8")
         self.assertIn("重複を検出（表示のみ）", source)
         self.assertIn("このタブは一覧表示だけで、ファイルを変更しません", source)
+        self.assertNotRegex(source, r"Button\([^)]*削除")
+
+
+@unittest.skipUnless(TK_AVAILABLE, "tkinter が利用できない環境ではスキップ")
+class CapacityMetricsTests(unittest.TestCase):
+    def test_normal_warning_danger(self) -> None:
+        ratio, pct, level = capacity_metrics(100, 30)
+        self.assertAlmostEqual(ratio, 0.70)
+        self.assertEqual(pct, "70%")
+        self.assertEqual(level, "normal")
+
+        ratio, pct, level = capacity_metrics(100, 20)
+        self.assertAlmostEqual(ratio, 0.80)
+        self.assertEqual(pct, "80%")
+        self.assertEqual(level, "warning")
+
+        ratio, pct, level = capacity_metrics(100, 5)
+        self.assertAlmostEqual(ratio, 0.95)
+        self.assertEqual(pct, "95%")
+        self.assertEqual(level, "danger")
+
+    def test_unknown_or_zero(self) -> None:
+        for total, free in ((0, 0), (None, 100), (100, None), (-1, 1)):
+            ratio, pct, level = capacity_metrics(total, free)
+            self.assertEqual(ratio, 0.0)
+            self.assertEqual(pct, "—")
+            self.assertEqual(level, "unknown")
+
+    def test_full_drive_clamps_to_one_hundred_percent(self) -> None:
+        ratio, pct, level = capacity_metrics(100, 0)
+        self.assertEqual(ratio, 1.0)
+        self.assertEqual(pct, "100%")
+        self.assertEqual(level, "danger")
+
+
+@unittest.skipUnless(TK_AVAILABLE, "tkinter が利用できない環境ではスキップ")
+class DedupFilterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.groups = [
+            {"id": "1", "name": "IMG_0001.MOV", "status": "verified", "review_required": False},
+            {"id": "2", "name": "IMG_0002.MOV", "status": "split", "review_required": True},
+            {"id": "3", "name": "A222.braw", "status": "mismatch", "review_required": False},
+            {"id": "4", "name": "notes.txt", "status": "unverified", "review_required": True},
+        ]
+
+    def test_all_and_status_filters(self) -> None:
+        self.assertEqual(len(filter_dedup_groups(self.groups, "すべて", "")), 4)
+        self.assertEqual(
+            [item["id"] for item in filter_dedup_groups(self.groups, "内容一致", "")],
+            ["1"],
+        )
+        self.assertEqual(
+            [item["id"] for item in filter_dedup_groups(self.groups, "一部のみ一致", "")],
+            ["2"],
+        )
+        self.assertEqual(
+            [item["id"] for item in filter_dedup_groups(self.groups, "内容不一致", "")],
+            ["3"],
+        )
+        self.assertEqual(
+            [item["id"] for item in filter_dedup_groups(self.groups, "要確認", "")],
+            ["2", "4"],
+        )
+
+    def test_query_is_substring_and_case_insensitive(self) -> None:
+        self.assertEqual(
+            [item["id"] for item in filter_dedup_groups(self.groups, "すべて", "img")],
+            ["1", "2"],
+        )
+        self.assertEqual(
+            [item["id"] for item in filter_dedup_groups(self.groups, "すべて", "BRA")],
+            ["3"],
+        )
+        self.assertEqual(
+            [item["id"] for item in filter_dedup_groups(self.groups, "内容一致", "0002")],
+            [],
+        )
+
+
+@unittest.skipUnless(TK_AVAILABLE, "tkinter が利用できない環境ではスキップ")
+class SortGroupRowsTests(unittest.TestCase):
+    def test_groups_payload_uses_counts_and_bytes(self) -> None:
+        payload = {
+            "groups": [
+                {
+                    "folder": "2026/2026-05-03/BMCC6K",
+                    "files": 2,
+                    "bytes": 2048,
+                    "cameras": {"BMCC6K": 2},
+                },
+                {
+                    "folder": "_undated/unknown",
+                    "files": 1,
+                    "bytes": 0,
+                    "cameras": {},
+                },
+            ]
+        }
+        rows = sort_group_rows(payload)
+        self.assertEqual(rows[0][0], "2026/2026-05-03/BMCC6K")
+        self.assertEqual(rows[0][1], "2")
+        self.assertEqual(rows[0][2], "2.0 KB")
+        self.assertEqual(rows[0][3], "BMCC6K")
+        self.assertEqual(rows[0][4], "2026-05-03")
+        self.assertEqual(rows[1][0], "_undated/unknown")
+        self.assertEqual(rows[1][2], "0 B")
+
+    def test_file_payload_is_grouped_by_target_folder(self) -> None:
+        payload = {
+            "options": {"by": "date"},
+            "files": [
+                {"target": "2026/2026-05-03", "size": 1024, "camera": "A", "date": "2026-05-03"},
+                {"target": "2026/2026-05-03", "size": 1024, "camera": "A", "date": "2026-05-03"},
+                {"target": "2026/2026-05-04", "size": 10, "camera": "B", "date": "2026-05-04"},
+            ],
+        }
+        rows = sort_group_rows(payload)
+        self.assertEqual(rows[0][0], "2026/2026-05-03")
+        self.assertEqual(rows[0][1], "2")
+        self.assertEqual(rows[0][2], "2.0 KB")
+        self.assertEqual(rows[1][0], "2026/2026-05-04")
+
+
+@unittest.skipUnless(TK_AVAILABLE, "tkinter が利用できない環境ではスキップ")
+class UiStateTests(unittest.TestCase):
+    def test_roundtrip_and_corrupt_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".state" / "ui-state.json"
+            state = {
+                "width": 1280,
+                "height": 900,
+                "x": 20,
+                "y": 30,
+                "sashes": {"main": 420, "right": 500},
+            }
+            save_ui_state(path, state)
+            self.assertTrue(path.exists())
+            self.assertEqual(load_ui_state(path), state)
+
+            path.write_text("{ not json", encoding="utf-8")
+            self.assertEqual(load_ui_state(path), {})
+            self.assertEqual(load_ui_state(Path(tmp) / "missing.json"), {})
+
+
+@unittest.skipUnless(TK_AVAILABLE, "tkinter が利用できない環境ではスキップ")
+class DesktopSafetyTests(unittest.TestCase):
+    def test_source_has_no_destructive_calls(self) -> None:
+        import backupkit.desktop_ui as desktop_ui
+
+        source = Path(desktop_ui.__file__).read_text(encoding="utf-8")
+        for token in ("os.remove", "os.unlink", "shutil.rmtree", "delete_candidates"):
+            self.assertNotIn(token, source)
         self.assertNotRegex(source, r"Button\([^)]*削除")

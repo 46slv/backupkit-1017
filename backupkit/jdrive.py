@@ -24,6 +24,7 @@ from __future__ import annotations
 import csv
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -79,6 +80,7 @@ class ProposalOptions:
     top: int = 50
     verify: bool = False
     algorithm: str = "sha256"
+    workers: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -92,6 +94,7 @@ class ProposalOptions:
             "top": self.top,
             "verify": self.verify,
             "algorithm": self.algorithm,
+            "workers": self.workers,
         }
 
 
@@ -363,13 +366,44 @@ def verify_proposals(
     payload: dict[str, Any],
     algorithm: str = "sha256",
     chunk_bytes: int = dedup.DEFAULT_CHUNK_BYTES,
+    workers: int = 0,
 ) -> dict[str, Any]:
     """Full-hash every DELETE_CANDIDATE against its keeper (read-only).
 
     The proposals are metadata-only by design; this step adds the mandatory
     content evidence. Copy candidates whose hash differs are demoted to
-    KEEP_HASH_MISMATCH and never become deletion candidates.
+    KEEP_HASH_MISMATCH and never become deletion candidates. Hashing is
+    parallelized, but rows and evidence keep their original deterministic order.
     """
+    paths: list[str] = []
+    seen: set[str] = set()
+    for row in payload["rows"]:
+        for path in (
+            (row["path"],)
+            if row["action"] == "KEEP"
+            else (row["keeper_path"], row["path"])
+        ):
+            if path not in seen:
+                seen.add(path)
+                paths.append(path)
+
+    effective_workers = (
+        workers if workers > 0 else min(4, max(1, os.cpu_count() or 2))
+    )
+    if effective_workers > 1 and len(paths) > 1:
+        with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+            results = list(
+                executor.map(
+                    lambda path: dedup.hash_file(path, algorithm, chunk_bytes),
+                    paths,
+                )
+            )
+    else:
+        results = [
+            dedup.hash_file(path, algorithm, chunk_bytes) for path in paths
+        ]
+    hashed = dict(zip(paths, results))
+
     keeper_hashes: dict[str, tuple[str, int]] = {}
     safe = 0
     safe_bytes = 0
@@ -380,15 +414,17 @@ def verify_proposals(
         if row["action"] == "KEEP":
             cached = keeper_hashes.get(row["path"])
             if cached is None:
-                result = dedup.hash_file(row["path"], algorithm, chunk_bytes)
-                if result.error:
+                result = hashed.get(row["path"])
+                if result is None or result.error:
                     continue
                 cached = (result.digest, int(result.hashed_bytes))
                 keeper_hashes[row["path"]] = cached
             continue
         keeper_path = row["keeper_path"]
         if keeper_path not in keeper_hashes:
-            result = dedup.hash_file(keeper_path, algorithm, chunk_bytes)
+            result = hashed.get(keeper_path)
+            if result is None:
+                result = dedup.hash_file(keeper_path, algorithm, chunk_bytes)
             if result.error:
                 row["action"] = "KEEP_ERROR"
                 row["verified"] = False
@@ -406,7 +442,9 @@ def verify_proposals(
                 )
                 continue
             keeper_hashes[keeper_path] = (result.digest, int(result.hashed_bytes))
-        candidate = dedup.hash_file(row["path"], algorithm, chunk_bytes)
+        candidate = hashed.get(row["path"])
+        if candidate is None:
+            candidate = dedup.hash_file(row["path"], algorithm, chunk_bytes)
         if candidate.error:
             row["action"] = "KEEP_ERROR"
             row["verified"] = False
@@ -764,7 +802,9 @@ def plan_proposals(
 
     proposal = build_proposals(file_groups, dir_groups)
     if options.verify:
-        proposal = verify_proposals(proposal, options.algorithm)
+        proposal = verify_proposals(
+            proposal, options.algorithm, workers=options.workers
+        )
 
     by_kind: dict[str, int] = {}
     for group in file_groups:

@@ -11,8 +11,10 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import re
 import tempfile
+import threading
 import unittest
 import uuid
 from pathlib import Path
@@ -72,7 +74,7 @@ class GroupingAndKeeperTests(unittest.TestCase):
         case = make_case("middle-diff")
         base = blob(300_000)
         variant = bytearray(base)
-        variant[150_000:150_100] = blob(100, seed=9)  # outside both sample windows
+        variant[150_000:150_100] = blob(100, seed=9)  # caught by the middle sample
 
         first = write(case / "a" / "TAKE01.braw", base)
         second = write(case / "b" / "TAKE01.braw", bytes(variant))
@@ -83,10 +85,13 @@ class GroupingAndKeeperTests(unittest.TestCase):
         self.assertTrue(group["hash_mismatch"])
         self.assertEqual(group["candidates"], [])
         self.assertEqual(plan["summary"]["candidate_files"], 0)
-        # Both copies were full-hashed because their samples collided.
-        self.assertEqual(plan["summary"]["hashed_files"], 2)
+        # The middle sample now proves the difference, so no full hash is needed.
+        self.assertEqual(plan["summary"]["hashed_files"], 0)
+        self.assertEqual(plan["summary"]["sampled_files"], 2)
         hashes = {member["hash"] for member in group["members"]}
-        self.assertEqual(len(hashes), 2)
+        self.assertEqual(hashes, {None})
+        hashed = {member["sample_hash"] for member in group["members"]}
+        self.assertEqual(len(hashed), 2)
         self.assertEqual({first.name, second.name}, {"TAKE01.braw"})
 
     def test_zero_filled_tail_is_flagged_and_never_a_deletion_candidate(self) -> None:
@@ -231,19 +236,35 @@ class HashingTests(unittest.TestCase):
         self.assertEqual(result.hashed_bytes, len(data))
         self.assertEqual(result.trailing_zero_bytes, 3_000)
 
-    def test_sample_hash_ignores_middle_but_catches_tail_changes(self) -> None:
+    def test_sample_hash_catches_middle_and_tail_changes(self) -> None:
         case = make_case("sample")
-        base = blob(200_000)
+        base = blob(300_000)
         middle = bytearray(base)
-        middle[100_000:100_050] = blob(50, seed=5)
+        middle[150_000:150_050] = blob(50, seed=5)
         tail = bytearray(base)
         tail[-1] = 0 if base[-1] else 1
         a = write(case / "a.bin", base)
         b = write(case / "b.bin", bytes(middle))
         c = write(case / "c.bin", bytes(tail))
 
-        self.assertEqual(dedup.sample_hash(a, len(base)).digest, dedup.sample_hash(b, len(base)).digest)
-        self.assertNotEqual(dedup.sample_hash(a, len(base)).digest, dedup.sample_hash(c, len(base)).digest)
+        a_sample = dedup.sample_hash(a, len(base))
+        b_sample = dedup.sample_hash(b, len(base))
+        c_sample = dedup.sample_hash(c, len(base))
+        self.assertNotEqual(a_sample.digest, b_sample.digest)
+        self.assertNotEqual(a_sample.digest, c_sample.digest)
+        self.assertEqual(
+            a_sample.hashed_bytes,
+            3 * dedup.DEFAULT_SAMPLE_BYTES,
+        )
+
+    def test_trailing_zero_run_fast_paths_and_edge_cases(self) -> None:
+        self.assertEqual(dedup._trailing_zero_run(b""), 0)
+        self.assertEqual(dedup._trailing_zero_run(b"abc"), 0)
+        self.assertEqual(dedup._trailing_zero_run(b"abc\x00\x00"), 2)
+        self.assertEqual(dedup._trailing_zero_run(b"\x00\x00\x00"), 3)
+        self.assertEqual(dedup._trailing_zero_run(b"\x00" * 8192), 8192)
+        self.assertEqual(dedup._trailing_zero_run(bytearray(b"x\x00")), 1)
+        self.assertEqual(dedup._trailing_zero_run(memoryview(b"x\x00\x00")), 2)
 
     def test_roots_are_deduplicated_and_nested_paths_are_dropped(self) -> None:
         case = make_case("roots")
@@ -251,6 +272,108 @@ class HashingTests(unittest.TestCase):
         child.mkdir()
         roots = dedup.normalize_roots([str(case), str(child), str(case)])
         self.assertEqual([str(path) for path in roots], [str(case)])
+
+
+class ScanWalkerTests(unittest.TestCase):
+    def test_scandir_walker_handles_nested_excluded_zero_and_links(self) -> None:
+        case = make_case("scandir")
+        outside = make_case("scandir-outside")
+        keep = write(case / "a" / "nested" / "keep.bin", b"keep")
+        zero = write(case / "a" / "empty.bin", b"")
+        excluded_dir = case / "System Volume Information"
+        excluded_dir.mkdir(parents=True)
+        excluded = write(excluded_dir / "junk.bin", b"junk")
+        outside_file = write(outside / "secret.bin", b"secret")
+
+        link_dir = case / "outside-link"
+        link_file = case / "a" / "outside-file-link"
+        links = 0
+        try:
+            os.symlink(outside, link_dir, target_is_directory=True)
+            links += 1
+        except (OSError, NotImplementedError):
+            pass
+        try:
+            os.symlink(outside_file, link_file)
+            links += 1
+        except (OSError, NotImplementedError):
+            pass
+
+        entries, skipped, warnings = dedup.scan_tree(
+            [case], dedup.ScanOptions()
+        )
+        paths = [entry.path for entry in entries]
+        self.assertIn(str(keep), paths)
+        self.assertNotIn(str(zero), paths)
+        self.assertNotIn(str(excluded), paths)
+        self.assertNotIn(str(outside_file), paths)
+        self.assertEqual(warnings, [])
+        self.assertEqual(skipped["zero_byte"], 1)
+        self.assertGreaterEqual(skipped["excluded_dir"], 1)
+        if links:
+            self.assertGreaterEqual(skipped["symlink"], links)
+
+        with_zero, with_zero_skipped, _ = dedup.scan_tree(
+            [case], dedup.ScanOptions(include_zero=True)
+        )
+        self.assertIn(str(zero), [entry.path for entry in with_zero])
+        self.assertEqual(with_zero_skipped["zero_byte"], 0)
+
+
+class ParallelAndCancellationTests(unittest.TestCase):
+    def test_workers_one_and_four_produce_identical_plans(self) -> None:
+        case = make_case("parallel")
+        large = blob(220_000, seed=3)
+        small = blob(5_000, seed=8)
+        for folder in ("a", "b", "c"):
+            write(case / folder / "same-name" / "LARGE.BIN", large)
+        for folder in ("a", "b"):
+            write(case / folder / "SMALL.BIN", small)
+        write(case / "c" / "UNIQUE.BIN", blob(9_000, seed=2))
+
+        serial = dedup.plan_dedup(
+            [str(case)], dedup.ScanOptions(workers=1)
+        )
+        parallel = dedup.plan_dedup(
+            [str(case)], dedup.ScanOptions(workers=4)
+        )
+
+        self.assertEqual(serial["groups"], parallel["groups"])
+        for key in (
+            "sampled_files",
+            "sampled_bytes",
+            "hashed_files",
+            "hashed_bytes",
+            "candidate_files",
+            "candidate_bytes",
+        ):
+            self.assertEqual(serial["summary"][key], parallel["summary"][key])
+        self.assertEqual(serial["safety"]["write_operations"], [])
+        self.assertEqual(parallel["safety"]["write_operations"], [])
+
+    def test_plan_dedup_observes_cancel_event(self) -> None:
+        case = make_case("cancel-plan")
+        write(case / "a" / "X.BIN", blob(4_000))
+        write(case / "b" / "X.BIN", blob(4_000))
+        cancel = threading.Event()
+
+        def progress(stage: str, current: int, total: int) -> None:
+            if stage == "scan":
+                cancel.set()
+
+        with self.assertRaises(dedup.DedupError):
+            dedup.plan_dedup(
+                [str(case)],
+                dedup.ScanOptions(workers=2),
+                progress=progress,
+                cancel=cancel,
+            )
+
+    def test_workers_validation_and_serialization(self) -> None:
+        self.assertEqual(dedup.ScanOptions().workers, 0)
+        self.assertEqual(dedup.ScanOptions(workers=4).to_dict()["workers"], 4)
+        with self.assertRaises(dedup.DedupError):
+            dedup.ScanOptions(workers=-1)
 
 
 class CliTests(unittest.TestCase):

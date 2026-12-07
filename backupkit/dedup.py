@@ -4,9 +4,9 @@ Pipeline
 --------
 1. metadata grouping: same file name (case-insensitive by default) + exact
    byte size, at least two copies;
-2. sample filter: SHA-256 over the first and last N bytes of each copy. Two
-   byte-identical files must have identical samples, so a group whose samples
-   are all distinct cannot contain a duplicate;
+2. sample filter: SHA-256 over the head, middle, and tail N-byte samples of
+   each copy. Two byte-identical files must have identical samples, so a group
+   whose samples are all distinct cannot contain a duplicate;
 3. full SHA-256 verification for the sample buckets that still collide;
 4. keep-one candidate list: per content-identical subgroup, one copy is the
    keeper and the others are shown as deletion candidates.
@@ -27,7 +27,9 @@ import hashlib
 import os
 import re
 import stat
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -41,8 +43,8 @@ from .scoring import keeper_score, keeper_sort_key
 SCHEMA = "backupkit.dedup/v1"
 HASH_ALGORITHMS = ("sha256", "sha1", "md5", "blake2b")
 DEFAULT_ALGORITHM = "sha256"
-DEFAULT_SAMPLE_BYTES = 64 * 1024  # read from BOTH ends; 128 KiB per file
-DEFAULT_CHUNK_BYTES = 1024 * 1024
+DEFAULT_SAMPLE_BYTES = 64 * 1024  # head + middle + tail samples
+DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB
 ZERO_TAIL_MIN_BYTES = 64 * 1024
 
 # OS / tool metadata that must never be treated as user data.
@@ -133,6 +135,22 @@ class DedupError(RuntimeError):
     """Raised when a dedup scan cannot run safely (bad root, write attempt)."""
 
 
+class CancelledError(DedupError):
+    """Raised when a caller cancels a dedup scan."""
+
+
+def _check_cancel(cancel: threading.Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise CancelledError("キャンセルされました。")
+
+
+def _effective_workers(workers: int) -> int:
+    """Turn ``workers=0`` (auto) into a conservative thread count."""
+    if workers > 0:
+        return workers
+    return min(4, max(1, os.cpu_count() or 2))
+
+
 # ----------------------------------------------------------------- helpers
 
 
@@ -200,13 +218,13 @@ def _hasher(algorithm: str):
         raise DedupError(f"未対応のハッシュ方式です: {algorithm}") from exc
 
 
-def _trailing_zero_run(block: bytes) -> int:
-    count = 0
-    for byte in reversed(block):
-        if byte:
-            break
-        count += 1
-    return count
+def _trailing_zero_run(block: bytes | bytearray | memoryview) -> int:
+    """Count trailing NUL bytes without scanning the common non-zero tail."""
+    if not block or block[-1] != 0:
+        return 0
+    if isinstance(block, memoryview):
+        block = block.tobytes()
+    return len(block) - len(block.rstrip(b"\x00"))
 
 
 def _zero_tail_flag(trailing_zero_bytes: int, sample_block: int) -> bool:
@@ -233,6 +251,7 @@ class ScanOptions:
     chunk_bytes: int = DEFAULT_CHUNK_BYTES
     max_groups: int | None = None
     max_files: int | None = None
+    workers: int = 0
 
     def __post_init__(self) -> None:
         if self.algorithm not in HASH_ALGORITHMS:
@@ -250,6 +269,8 @@ class ScanOptions:
             raise DedupError("max_groups は 1 以上にしてください。")
         if self.max_files is not None and self.max_files < 1:
             raise DedupError("max_files は 1 以上にしてください。")
+        if self.workers < 0:
+            raise DedupError("workers は 0 以上にしてください。")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -263,6 +284,7 @@ class ScanOptions:
             "chunk_bytes": self.chunk_bytes,
             "max_groups": self.max_groups,
             "max_files": self.max_files,
+            "workers": self.workers,
             "follow_symlinks": False,
         }
 
@@ -306,6 +328,7 @@ class _Member:
     tail_exact: bool = False
     error: str | None = None
     risk: list[str] = field(default_factory=list)
+    review_required: bool = False
     role: str = "distinct"
 
     def to_dict(self) -> dict[str, Any]:
@@ -369,8 +392,14 @@ def scan_tree(
     roots: Iterable[Path],
     options: ScanOptions,
     progress: Progress | None = None,
+    cancel: threading.Event | None = None,
 ) -> tuple[list[FileEntry], dict[str, int], list[str]]:
-    """Collect regular-file metadata under `roots` without following links."""
+    """Collect regular-file metadata under `roots` without following links.
+
+    The iterative ``os.scandir`` walk consumes the cached ``DirEntry.stat``
+    result, avoiding a second metadata syscall per file on Windows.  Directory
+    reparse points are counted and skipped just like ``os.walk(followlinks=False)``.
+    """
     entries: list[FileEntry] = []
     skipped: dict[str, int] = {
         "excluded_dir": 0,
@@ -384,85 +413,92 @@ def scan_tree(
     }
     warnings: list[str] = []
     truncated = False
+    scanned = 0
 
     for root in roots:
+        _check_cancel(cancel)
         root_text = str(root)
-
-        def onerror(_exc: OSError) -> None:
-            skipped["unreadable_dir"] += 1
-
-        for dirpath, dirnames, filenames in os.walk(
-            root_text, topdown=True, onerror=onerror, followlinks=False
-        ):
-            kept_dirs = []
-            for dirname in dirnames:
-                full = os.path.join(dirpath, dirname)
-                if dirname.casefold() in EXCLUDED_DIR_NAMES:
-                    skipped["excluded_dir"] += 1
-                    continue
-                if options.exclude_cache and dirname.casefold() in CACHE_DIR_NAMES:
-                    skipped["excluded_dir"] += 1
-                    continue
-                try:
-                    if _reparse_point(os.stat(full, follow_symlinks=False)):
+        stack: list[tuple[str, tuple[str, ...], int]] = [(root_text, (), 0)]
+        while stack:
+            _check_cancel(cancel)
+            current, relative_dirs, depth = stack.pop()
+            try:
+                iterator = os.scandir(current)
+            except OSError:
+                skipped["unreadable_dir"] += 1
+                continue
+            child_dirs: list[tuple[str, tuple[str, ...], int]] = []
+            with iterator:
+                for entry in iterator:
+                    _check_cancel(cancel)
+                    scanned += 1
+                    filename = entry.name
+                    lowered = filename.casefold()
+                    if progress is not None and scanned % 2000 == 0:
+                        progress("scan", len(entries), 0)
+                    _check_cancel(cancel)
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        skipped["stat_error"] += 1
+                        continue
+                    if _reparse_point(st):
                         skipped["symlink"] += 1
                         continue
-                except OSError:
-                    skipped["stat_error"] += 1
-                    continue
-                kept_dirs.append(dirname)
-            dirnames[:] = kept_dirs
-
-            relative = os.path.relpath(dirpath, root_text)
-            relative_dirs = (
-                [] if relative in (".", "") else relative.split(os.sep)
-            )
-            depth = len(relative_dirs)
-
-            for filename in filenames:
-                full = os.path.join(dirpath, filename)
-                try:
-                    st = os.stat(full, follow_symlinks=False)
-                except OSError:
-                    skipped["stat_error"] += 1
-                    continue
-                if _reparse_point(st):
-                    skipped["symlink"] += 1
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    skipped["not_regular"] += 1
-                    continue
-                if is_system_metadata(filename):
-                    skipped["system_file"] += 1
-                    continue
-                if st.st_size == 0 and not options.include_zero:
-                    skipped["zero_byte"] += 1
-                    continue
-                if st.st_size < options.min_size:
-                    skipped["small"] += 1
-                    continue
-                kind = classify_path(full, relative_dirs)
-                if options.exclude_cache and kind == "cache":
-                    skipped["excluded_dir"] += 1
-                    continue
-                entries.append(
-                    FileEntry(
-                        path=full,
-                        name=filename,
-                        size=int(st.st_size),
-                        mtime_ns=int(st.st_mtime_ns),
-                        depth=depth,
-                        kind=kind,
-                        root=root_text,
+                    if stat.S_ISDIR(st.st_mode):
+                        if lowered in EXCLUDED_DIR_NAMES:
+                            skipped["excluded_dir"] += 1
+                            continue
+                        if options.exclude_cache and lowered in CACHE_DIR_NAMES:
+                            skipped["excluded_dir"] += 1
+                            continue
+                        child_dirs.append(
+                            (
+                                entry.path,
+                                relative_dirs + (filename,),
+                                depth + 1,
+                            )
+                        )
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        skipped["not_regular"] += 1
+                        continue
+                    if is_system_metadata(filename):
+                        skipped["system_file"] += 1
+                        continue
+                    if st.st_size == 0 and not options.include_zero:
+                        skipped["zero_byte"] += 1
+                        continue
+                    if st.st_size < options.min_size:
+                        skipped["small"] += 1
+                        continue
+                    kind = classify_path(entry.path, relative_dirs)
+                    if options.exclude_cache and kind == "cache":
+                        skipped["excluded_dir"] += 1
+                        continue
+                    entries.append(
+                        FileEntry(
+                            path=entry.path,
+                            name=filename,
+                            size=int(st.st_size),
+                            mtime_ns=int(st.st_mtime_ns),
+                            depth=depth,
+                            kind=kind,
+                            root=root_text,
+                        )
                     )
-                )
-                if options.max_files is not None and len(entries) >= options.max_files:
-                    truncated = True
-                    break
+                    if (
+                        options.max_files is not None
+                        and len(entries) >= options.max_files
+                    ):
+                        truncated = True
+                        break
             if truncated:
                 break
+            stack.extend(reversed(child_dirs))
         if progress is not None:
             progress("scan", len(entries), 0)
+        _check_cancel(cancel)
         if truncated:
             warnings.append(
                 f"max_files={options.max_files} に達したため走査を打ち切りました。"
@@ -485,16 +521,19 @@ def hash_file(
     digest = _hasher(algorithm)
     total = 0
     trailing = 0
+    buffer = bytearray(chunk_bytes)
+    view = memoryview(buffer)
     try:
         with open(path, "rb") as handle:
             while True:
-                block = handle.read(chunk_bytes)
-                if not block:
+                count = handle.readinto(buffer)
+                if not count:
                     break
+                block = view[:count]
                 digest.update(block)
-                total += len(block)
+                total += count
                 zeros = _trailing_zero_run(block)
-                trailing = trailing + zeros if zeros == len(block) else zeros
+                trailing = trailing + zeros if zeros == count else zeros
     except OSError as exc:
         return HashResult(digest="", hashed_bytes=total, trailing_zero_bytes=trailing, error=str(exc))
     return HashResult(
@@ -510,11 +549,16 @@ def sample_hash(
     algorithm: str = DEFAULT_ALGORITHM,
     sample_bytes: int = DEFAULT_SAMPLE_BYTES,
 ) -> HashResult:
-    """Digest of the first and last `sample_bytes` bytes (read-only, cheap)."""
+    """Digest of head/middle/tail samples (read-only, cheap).
+
+    For files larger than three sample blocks a middle sample is included, so
+    differences far from both ends cannot hide behind an identical sample.
+    """
     digest = _hasher(algorithm)
     digest.update(f"n{size};".encode("ascii"))
     block = max(1, int(sample_bytes))
     head = b""
+    middle = b""
     tail = b""
     total = 0
     trailing = 0
@@ -522,12 +566,18 @@ def sample_hash(
         with open(path, "rb") as handle:
             head = handle.read(min(size, block))
             if size > len(head):
+                if size > block * 3:
+                    mid_offset = (size - block) // 2
+                    handle.seek(mid_offset)
+                    middle = handle.read(block)
                 offset = max(len(head), size - block)
                 handle.seek(offset)
                 tail = handle.read(size - offset)
         digest.update(head)
+        if middle:
+            digest.update(middle)
         digest.update(tail)
-        total = len(head) + len(tail)
+        total = len(head) + len(middle) + len(tail)
         trailing = _trailing_zero_run(tail) if tail else 0
     except OSError as exc:
         return HashResult(digest="", hashed_bytes=total, trailing_zero_bytes=trailing, error=str(exc))
@@ -578,104 +628,141 @@ def _keeper_reason(member: _Member) -> str:
     return " / ".join(parts)
 
 
-def _analyze_group(
-    group_id: str,
-    members: list[FileEntry],
+@dataclass
+class _GroupWork:
+    group_id: str
+    members: list[FileEntry]
+    states: list[_Member]
+
+
+def _preview_group(work: _GroupWork) -> dict[str, Any]:
+    """Metadata-only group view: no file contents are read."""
+    for state in work.states:
+        state.role = "unverified"
+    return {
+        "id": work.group_id,
+        "name": work.members[0].name,
+        "size": work.members[0].size,
+        "copies": len(work.members),
+        "kind": _dominant_kind(work.states),
+        "status": "unverified",
+        "review_required": True,
+        "hash_mismatch": None,
+        "keeper": None,
+        "keepers": [],
+        "candidates": [],
+        "reclaim_bytes": 0,
+        "subgroups": [],
+        "members": sorted(
+            (state.to_dict() for state in work.states),
+            key=lambda item: item["path"].casefold(),
+        ),
+    }
+
+
+def _phase1_hash(
+    state: _Member,
+    options: ScanOptions,
+    cancel: threading.Event | None,
+) -> HashResult:
+    _check_cancel(cancel)
+    entry = state.entry
+    if entry.size <= options.sample_bytes:
+        return hash_file(entry.path, options.algorithm, options.chunk_bytes)
+    return sample_hash(
+        entry.path, entry.size, options.algorithm, options.sample_bytes
+    )
+
+
+def _apply_phase1(
+    state: _Member,
+    result: HashResult,
     options: ScanOptions,
     stats: dict[str, int],
-) -> dict[str, Any]:
-    states = [_Member(entry) for entry in members]
-    review_required = False
+) -> None:
+    entry = state.entry
+    if entry.size <= options.sample_bytes:
+        if result.error:
+            state.error = result.error
+            state.risk.append("hash_error")
+            state.review_required = True
+            return
+        state.sample = result.digest
+        state.sample_full = True
+        state.digest = result.digest
+        state.trailing_zero_bytes = result.trailing_zero_bytes
+        state.tail_exact = True
+        stats["hashed_files"] += 1
+        stats["hashed_bytes"] += result.hashed_bytes
+        if result.hashed_bytes != entry.size:
+            state.risk.append("size_changed")
+            state.review_required = True
+    else:
+        if result.error:
+            state.error = result.error
+            state.risk.append("hash_error")
+            state.review_required = True
+            return
+        state.sample = result.digest
+        state.trailing_zero_bytes = result.trailing_zero_bytes
+        stats["sampled_files"] += 1
+        stats["sampled_bytes"] += result.hashed_bytes
+    if _zero_tail_flag(state.trailing_zero_bytes, options.sample_bytes):
+        state.risk.append("zero_filled_tail")
+        state.review_required = True
 
-    if not options.full_hash:
-        # Metadata preview: no file contents are read at all.
-        for state in states:
-            state.role = "unverified"
-        return {
-            "id": group_id,
-            "name": members[0].name,
-            "size": members[0].size,
-            "copies": len(members),
-            "kind": _dominant_kind(states),
-            "status": "unverified",
-            "review_required": True,
-            "hash_mismatch": None,
-            "keeper": None,
-            "keepers": [],
-            "candidates": [],
-            "reclaim_bytes": 0,
-            "subgroups": [],
-            "members": sorted(
-                (state.to_dict() for state in states),
-                key=lambda item: item["path"].casefold(),
-            ),
-        }
 
-    # Phase 1: sample filter (whole-file hash for files smaller than the sample).
-    for state in states:
-        entry = state.entry
-        if entry.size <= options.sample_bytes:
-            result = hash_file(entry.path, options.algorithm, options.chunk_bytes)
-            if result.error:
-                state.error = result.error
-                state.risk.append("hash_error")
-                review_required = True
+def _phase2_candidates(works: Iterable[_GroupWork]) -> list[_Member]:
+    """Full-hash only the members whose samples still collide."""
+    tasks: list[_Member] = []
+    for work in works:
+        buckets: dict[str, list[_Member]] = {}
+        for state in work.states:
+            if state.sample:
+                buckets.setdefault(state.sample, []).append(state)
+        for bucket in buckets.values():
+            if len(bucket) < 2:
                 continue
-            state.sample = result.digest
-            state.sample_full = True
-            state.digest = result.digest
-            state.trailing_zero_bytes = result.trailing_zero_bytes
-            state.tail_exact = True
-            stats["hashed_files"] += 1
-            stats["hashed_bytes"] += result.hashed_bytes
-            if result.hashed_bytes != entry.size:
-                state.risk.append("size_changed")
-                review_required = True
-        else:
-            result = sample_hash(
-                entry.path, entry.size, options.algorithm, options.sample_bytes
-            )
-            if result.error:
-                state.error = result.error
-                state.risk.append("hash_error")
-                review_required = True
-                continue
-            state.sample = result.digest
-            state.trailing_zero_bytes = result.trailing_zero_bytes
-            stats["sampled_files"] += 1
-            stats["sampled_bytes"] += result.hashed_bytes
-        if _zero_tail_flag(state.trailing_zero_bytes, options.sample_bytes):
-            state.risk.append("zero_filled_tail")
-            review_required = True
+            for state in bucket:
+                if not state.sample_full and not state.error:
+                    tasks.append(state)
+    return tasks
 
-    # Phase 2: full hash only for the samples that still collide.
-    buckets: dict[str, list[_Member]] = {}
-    for state in states:
-        if state.sample:
-            buckets.setdefault(state.sample, []).append(state)
-    for bucket in buckets.values():
-        if len(bucket) < 2:
-            continue
-        for state in bucket:
-            if state.sample_full or state.error:
-                continue
-            result = hash_file(state.entry.path, options.algorithm, options.chunk_bytes)
-            stats["hashed_files"] += 1
-            stats["hashed_bytes"] += result.hashed_bytes
-            if result.error:
-                state.error = result.error
-                state.risk.append("hash_error")
-                review_required = True
-                continue
-            state.digest = result.digest
-            state.trailing_zero_bytes = result.trailing_zero_bytes
-            state.tail_exact = True
-            if result.hashed_bytes != state.entry.size:
-                state.risk.append("size_changed")
-                review_required = True
-            if "zero_filled_tail" in state.risk and result.trailing_zero_bytes == 0:
-                state.risk.remove("zero_filled_tail")
 
+def _phase2_hash(
+    state: _Member,
+    options: ScanOptions,
+    cancel: threading.Event | None,
+) -> HashResult:
+    _check_cancel(cancel)
+    return hash_file(state.entry.path, options.algorithm, options.chunk_bytes)
+
+
+def _apply_phase2(
+    state: _Member,
+    result: HashResult,
+    stats: dict[str, int],
+) -> None:
+    stats["hashed_files"] += 1
+    stats["hashed_bytes"] += result.hashed_bytes
+    if result.error:
+        state.error = result.error
+        state.risk.append("hash_error")
+        state.review_required = True
+        return
+    state.digest = result.digest
+    state.trailing_zero_bytes = result.trailing_zero_bytes
+    state.tail_exact = True
+    if result.hashed_bytes != state.entry.size:
+        state.risk.append("size_changed")
+        state.review_required = True
+    if "zero_filled_tail" in state.risk and result.trailing_zero_bytes == 0:
+        state.risk.remove("zero_filled_tail")
+
+
+def _finish_group(work: _GroupWork) -> dict[str, Any]:
+    states = work.states
+    members = work.members
     content: dict[str, list[_Member]] = {}
     for state in states:
         if state.digest:
@@ -712,9 +799,7 @@ def _analyze_group(
                 "copies": len(bucket),
                 "keeper": keeper.entry.path,
                 "candidates": [item["path"] for item in subgroup_candidates],
-                "reclaim_bytes": sum(
-                    item.entry.size for item in bucket[1:]
-                ),
+                "reclaim_bytes": sum(item.entry.size for item in bucket[1:]),
             }
         )
 
@@ -738,17 +823,17 @@ def _analyze_group(
     else:
         status = "unverified"
 
-    if any("zero_filled_tail" in state.risk for state in states):
-        review_required = True
-
-    group_kind = _dominant_kind(states)
+    review_required = any(
+        state.review_required or "zero_filled_tail" in state.risk
+        for state in states
+    )
     reclaim = sum(item["size"] for item in candidates)
     return {
-        "id": group_id,
+        "id": work.group_id,
         "name": members[0].name,
         "size": members[0].size,
         "copies": len(members),
-        "kind": group_kind,
+        "kind": _dominant_kind(states),
         "status": status,
         "review_required": review_required,
         "hash_mismatch": None if status == "unverified" else status != "verified",
@@ -775,18 +860,47 @@ def _dominant_kind(states: list[_Member]) -> str:
 # ------------------------------------------------------------------ public
 
 
+def _run_hash_jobs(
+    tasks: list[_Member],
+    worker: Callable[[_Member], HashResult],
+    executor: ThreadPoolExecutor | None,
+    cancel: threading.Event | None,
+    progress: Progress | None,
+) -> list[HashResult]:
+    if not tasks:
+        return []
+    _check_cancel(cancel)
+    iterator = (
+        executor.map(worker, tasks)
+        if executor is not None and len(tasks) > 1
+        else map(worker, tasks)
+    )
+    results: list[HashResult] = []
+    for index, result in enumerate(iterator, 1):
+        results.append(result)
+        if progress is not None and (index == len(tasks) or index % 200 == 0):
+            progress("hash", index, len(tasks))
+        _check_cancel(cancel)
+    _check_cancel(cancel)
+    return results
+
+
 def plan_dedup(
     roots: Iterable[str | os.PathLike[str]],
     options: ScanOptions | None = None,
     excluded_drives: Iterable[str] = HARD_EXCLUDED_DRIVES,
     progress: Progress | None = None,
+    cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run the read-only detection pipeline and return a JSON-ready plan."""
     options = options or ScanOptions()
     started = time.monotonic()
     normalized = normalize_roots(roots, excluded_drives)
-    entries, skipped, scan_warnings = scan_tree(normalized, options, progress)
+    entries, skipped, scan_warnings = scan_tree(
+        normalized, options, progress, cancel=cancel
+    )
 
+    _check_cancel(cancel)
     metadata_groups = group_entries(entries, options.ignore_case)
     selected = (
         metadata_groups
@@ -801,13 +915,51 @@ def plan_dedup(
         "hashed_files": 0,
         "hashed_bytes": 0,
     }
-    groups: list[dict[str, Any]] = []
-    for index, members in enumerate(selected):
-        groups.append(
-            _analyze_group(f"dup-{index + 1:06d}", members, options, stats)
+    works = [
+        _GroupWork(
+            group_id=f"dup-{index + 1:06d}",
+            members=members,
+            states=[_Member(entry) for entry in members],
         )
-        if progress is not None:
-            progress("hash", index + 1, len(selected))
+        for index, members in enumerate(selected)
+    ]
+
+    groups: list[dict[str, Any]]
+    if not options.full_hash:
+        groups = [_preview_group(work) for work in works]
+    else:
+        effective_workers = _effective_workers(options.workers)
+        phase1 = [state for work in works for state in work.states]
+        executor = (
+            ThreadPoolExecutor(max_workers=effective_workers)
+            if effective_workers > 1 and len(phase1) > 1
+            else None
+        )
+        try:
+            phase1_results = _run_hash_jobs(
+                phase1,
+                lambda state: _phase1_hash(state, options, cancel),
+                executor,
+                cancel,
+                progress,
+            )
+            for state, result in zip(phase1, phase1_results):
+                _apply_phase1(state, result, options, stats)
+
+            phase2 = _phase2_candidates(works)
+            phase2_results = _run_hash_jobs(
+                phase2,
+                lambda state: _phase2_hash(state, options, cancel),
+                executor,
+                cancel,
+                progress,
+            )
+            for state, result in zip(phase2, phase2_results):
+                _apply_phase2(state, result, stats)
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
+        groups = [_finish_group(work) for work in works]
 
     groups.sort(key=lambda group: (-group["reclaim_bytes"], -group["size"], group["name"].casefold()))
     for index, group in enumerate(groups):
