@@ -24,12 +24,16 @@ from .dedup import (
 )
 from . import jdrive
 from . import history, inventory, media
+from . import mirror as mirror_mod
 from . import delete as delete_mod
 from .delete import DeleteError
 from .history import HistoryError
 from .inventory import InventoryError, TRIGGERS as INVENTORY_TRIGGERS
 from .fingerprint import FingerprintError
 from .manifest import ManifestError
+from .mirror import MirrorError
+from . import mirror_apply as mirror_apply_mod
+from .mirror_apply import MirrorApplyError
 from .planner import BackupError
 from . import service
 
@@ -435,6 +439,208 @@ def _print_delete(data: dict[str, Any]) -> None:
     print(f"サマリ: {data.get('summary_path')}")
 
 
+def _print_mirror_index(data: dict[str, Any]) -> None:
+    summary = data.get("summary") or {}
+    scan = data.get("scan") or {}
+    hash_info = data.get("hash") or {}
+    print(
+        f"backupkit {__version__} / {IDENTITY} - ミラー照合 index（読み取り専用 / 削除しません）"
+    )
+    print(f"D側 (src): {data.get('src')}")
+    print(f"G側 (dst): {data.get('dst')}")
+    print(f"DB: {data.get('db')}")
+    if data.get("progress_path"):
+        print(f"進捗 JSONL: {data.get('progress_path')}")
+    src_scan = scan.get("src") or {}
+    dst_scan = scan.get("dst") or {}
+    print(
+        f"走査: D files={src_scan.get('files', 0):,} / dirs={src_scan.get('dirs', 0):,} / "
+        f"{_size(src_scan.get('bytes'))}  "
+        f"G files={dst_scan.get('files', 0):,} / dirs={dst_scan.get('dirs', 0):,} / "
+        f"{_size(dst_scan.get('bytes'))}"
+    )
+    print(
+        f"照合: {hash_info.get('algorithm')} / 並列={hash_info.get('workers')} / "
+        f"ハッシュ済み={hash_info.get('pairs_hashed', 0):,} 組 / "
+        f"再利用={hash_info.get('pairs_reused', 0):,} 組 / "
+        f"読んだ量={_size(hash_info.get('bytes_read'))}"
+    )
+    by_status = summary.get("by_status") or {}
+    parts = [
+        f"{status}={values.get('files', 0):,} ({_size(values.get('bytes'))})"
+        for status, values in by_status.items()
+        if status != "dir"
+    ]
+    print("判定: " + (" / ".join(parts) if parts else "-"))
+    print(
+        f"削除候補: {summary.get('deletable_files', 0):,} ファイル / "
+        f"{_size(summary.get('deletable_bytes'))}"
+    )
+    print(
+        f"状態: {'完了' if data.get('completed') else '途中（同じ --db に --resume で再開）'} / "
+        f"所要 {data.get('elapsed_sec')} 秒"
+    )
+    if not data.get("completed"):
+        print("未照合の組は pending のまま残っています（削除候補にはなりません）。")
+    print("D/G 側は読み取りのみ。削除・移動・改名・属性変更は行いません。")
+
+
+def _print_mirror_report(data: dict[str, Any]) -> None:
+    summary = data.get("summary") or {}
+    run = data.get("run") or {}
+    by_status = summary.get("by_status") or {}
+    print(
+        f"backupkit {__version__} / {IDENTITY} - ミラー照合レポート（削除はしていません）"
+    )
+    print(f"D側: {data.get('src')}")
+    print(f"G側: {data.get('dst')}")
+    print(
+        f"実行: run {run.get('run_id')} / {run.get('status')} / "
+        f"所要 {run.get('elapsed_sec')} 秒 / 照合 {run.get('hashed_pairs', 0):,} 組 / "
+        f"再利用 {run.get('reused_pairs', 0):,} 組"
+    )
+    print(
+        f"対象: {summary.get('files', 0):,} ファイル / "
+        f"{_size(summary.get('bytes'))} / フォルダ {summary.get('dirs', 0):,}"
+    )
+    print(
+        f"削除候補（内容一致）: {summary.get('deletable_files', 0):,} ファイル / "
+        f"{_size(summary.get('deletable_bytes'))}"
+    )
+    print(
+        f"keep: {summary.get('keep_files', 0):,} ファイル / "
+        f"{_size(summary.get('keep_bytes'))}"
+    )
+    for status in (
+        "missing",
+        "size_diff",
+        "hash_diff",
+        "kind_mismatch",
+        "reparse",
+        "error",
+        "pending",
+    ):
+        values = by_status.get(status)
+        if values:
+            print(
+                f"  {status}: {values.get('files', 0):,} ファイル / "
+                f"{_size(values.get('bytes'))}"
+            )
+    print(
+        f"内容不一致の独立一覧: {len(data.get('hash_diff') or []):,} 件 / "
+        f"エラー一覧: {len(data.get('errors') or []):,} 件"
+    )
+    for label, path in (data.get("outputs") or {}).items():
+        print(f"出力 {label}: {path}")
+    print(
+        f"終了コード予定: {2 if summary.get('deletable_files') else 0} "
+        "(2=削除候補あり, 0=候補なし)"
+    )
+
+
+def _print_mirror_plan(data: dict[str, Any]) -> None:
+    summary = data.get("summary") or {}
+    folders = summary.get("folders") or []
+    print(
+        f"backupkit {__version__} / {IDENTITY} - mirror 削除計画（このコマンドは削除しません）"
+    )
+    print(f"D側 (src): {data.get('src')}")
+    print(f"G側 (dst): {data.get('dst')}")
+    print(f"DB: {data.get('db')}")
+    print(
+        f"対象候補（equal）: {summary.get('available_files', 0):,} ファイル / "
+        f"{_size(summary.get('available_bytes'))}"
+    )
+    print(
+        f"計画: {summary.get('files', 0):,} ファイル / "
+        f"{_size(summary.get('bytes'))}"
+    )
+    for bucket in folders[:15]:
+        print(
+            f"  {bucket['folder']}: {bucket['files']:,} ファイル / "
+            f"{_size(bucket['bytes'])}"
+        )
+    if len(folders) > 15:
+        print(f"  ... 他 {len(folders) - 15:,} フォルダ")
+    print(f"承認 CSV: {data.get('approval_csv')}")
+    print(f"Markdown: {data.get('plan_md')}")
+    print(f"JSON: {data.get('plan_json')}")
+    print("")
+    print("何も削除していません。承認後に mirror apply で実行します。")
+
+
+def _print_mirror_apply(data: dict[str, Any]) -> None:
+    summary = data.get("summary") or {}
+    dry_run = bool(data.get("dry_run"))
+    print(
+        f"backupkit {__version__} / {IDENTITY} - mirror apply"
+        f"（{'ドライラン / 削除しません' if dry_run else '実行'}）"
+    )
+    print(f"D側 (src): {data.get('src')}")
+    print(f"G側 (dst): {data.get('dst')}")
+    print(f"承認 CSV: {data.get('approval')}")
+    print(
+        f"対象候補: {summary.get('eligible_files', 0):,} ファイル / "
+        f"{_size(summary.get('eligible_bytes'))}"
+    )
+    if dry_run:
+        print(
+            f"削除予定: {summary.get('planned', 0):,} ファイル / "
+            f"{_size(summary.get('planned_bytes'))}"
+        )
+    else:
+        print(
+            f"削除: {summary.get('deleted', 0):,} ファイル / "
+            f"{_size(summary.get('deleted_bytes'))}"
+        )
+    print(
+        f"skip: {summary.get('skipped', 0):,} / "
+        f"次回に残す候補: {summary.get('remaining', 0):,}"
+    )
+    reasons = summary.get("skip_reasons") or {}
+    if reasons:
+        print("skip 理由: " + ", ".join(f"{k}={v:,}" for k, v in reasons.items()))
+    if summary.get("pruned_dirs"):
+        print(f"空ディレクトリ削除: {summary['pruned_dirs']:,}")
+    if not dry_run:
+        print(
+            f"D: 空き容量: {_size(summary.get('free_bytes_before'))} -> "
+            f"{_size(summary.get('free_bytes_after'))}"
+        )
+    print(f"所要: {summary.get('elapsed_sec')} 秒")
+    if data.get("log"):
+        print(f"JSONL ログ: {data.get('log')}")
+    if data.get("summary_md"):
+        print(f"サマリ: {data.get('summary_md')}")
+    print("終了コード予定: " + str(data.get("exit_code")))
+
+
+def _print_mirror_restore(data: dict[str, Any]) -> None:
+    summary = data.get("summary") or {}
+    print(
+        f"backupkit {__version__} / {IDENTITY} - mirror 復元計画（削除はしません）"
+    )
+    print(f"D側 (src): {data.get('src')}")
+    print(f"G側 (dst): {data.get('dst')}")
+    print(f"削除ログ: {data.get('log')}")
+    print(
+        f"削除済み: {summary.get('files', 0):,} ファイル / "
+        f"{_size(summary.get('bytes'))}"
+    )
+    if summary.get("malformed_log_lines"):
+        print(f"注意: 壊れたログ行 {summary['malformed_log_lines']:,}")
+    if summary.get("outside_src"):
+        print(f"注意: 対象外のパス {summary['outside_src']:,} 行を除外")
+    commands = data.get("commands") or []
+    print(f"復元コマンド: {len(commands):,} 行")
+    for command in commands[:5]:
+        print("  " + command)
+    if len(commands) > 5:
+        print(f"  ... 他 {len(commands) - 5:,} 行")
+    for label, path in (data.get("outputs") or {}).items():
+        print(f"出力 {label}: {path}")
+
+
 def _handle_error(args: argparse.Namespace, message: str) -> int:
     if getattr(args, "json", False):
         _emit_json({"ok": False, "command": getattr(args, "command", None), "error": message})
@@ -808,6 +1014,172 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"1回に削除する上限バイト数（既定 {delete_mod.DEFAULT_MAX_BYTES}）",
     )
 
+    p_mirror = sub.add_parser(
+        "mirror",
+        help="D/G の同一内容コピーを SHA-256 で検証（読み取り専用 / 削除しない）",
+        description=(
+            "2 つのツリーを相対パス（大小文字無視）で対応付け、サイズ一致の組だけを\n"
+            "両側フル SHA-256 で照合します。内容一致だけを削除候補として記録します。\n"
+            "D/G 側は読み取りのみ。DB・進捗・レポートは走査対象の外側にだけ書きます。\n"
+            "削除機能は実装していません（第2フェーズで別途）。"
+        ),
+        epilog=(
+            "終了コード:\n"
+            "  index : 0 = 完了 / 2 = 途中（--resume で再開） / 1 = エラー\n"
+            "  report: 0 = 削除候補なし / 2 = 削除候補あり / 1 = エラー\n"
+        ),
+    )
+    mirror_sub = p_mirror.add_subparsers(dest="mirror_mode", required=True)
+    p_mirror_index = mirror_sub.add_parser(
+        "index",
+        help="両ツリーを走査・ハッシュ照合し SQLite に記録（中断再開可）",
+    )
+    p_mirror_index.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
+    p_mirror_index.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+    p_mirror_index.add_argument(
+        "--src", metavar="DIR", required=True, help="D 側（削除候補を探す側）"
+    )
+    p_mirror_index.add_argument(
+        "--dst", metavar="DIR", required=True, help="G 側（コピーが存在するはずの側）"
+    )
+    p_mirror_index.add_argument(
+        "--db", metavar="PATH", required=True,
+        help="SQLite の保存先（--src / --dst の外側。例: E:\\...\\mirror.sqlite3）",
+    )
+    p_mirror_index.add_argument(
+        "--workers", type=int, default=mirror_mod.DEFAULT_WORKERS, metavar="N",
+        help=f"ハッシュ並列数（既定 {mirror_mod.DEFAULT_WORKERS}）",
+    )
+    p_mirror_index.add_argument(
+        "--resume", action="store_true",
+        help="既存 DB のハッシュ済み組を再利用して再開（src/dst が同じ DB であること）",
+    )
+    p_mirror_index.add_argument(
+        "--progress", metavar="PATH", default=None,
+        help="進捗 JSONL の追記先（--src / --dst の外側）",
+    )
+    p_mirror_index.add_argument(
+        "--max-seconds", type=float, default=None, metavar="N",
+        help="この秒数で打ち切る（未処理は pending のまま。--resume で再開）",
+    )
+
+    p_mirror_report = mirror_sub.add_parser(
+        "report",
+        help="index の DB から Markdown / CSV / JSON を生成（削除しない）",
+    )
+    p_mirror_report.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
+    p_mirror_report.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+    p_mirror_report.add_argument(
+        "--db", metavar="PATH", required=True, help="mirror index が作った SQLite"
+    )
+    p_mirror_report.add_argument(
+        "--out", metavar="DIR", required=True,
+        help="レポートの出力先（--src / --dst の外側）",
+    )
+    p_mirror_report.add_argument(
+        "--top", type=int, default=15, metavar="N",
+        help="Markdown に載せる上位フォルダ数（既定 15）",
+    )
+
+    p_mirror_plan = mirror_sub.add_parser(
+        "plan",
+        help="equal ファイルから削除計画（承認 CSV）を作る（削除しない）",
+        epilog=(
+            "終了コード:\n"
+            "  0 = 計画 0 件\n"
+            "  2 = 計画あり（削除はまだ実行していません）\n"
+            "  1 = エラー\n"
+        ),
+    )
+    p_mirror_plan.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
+    p_mirror_plan.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+    p_mirror_plan.add_argument(
+        "--db", metavar="PATH", required=True, help="mirror index が作った SQLite"
+    )
+    p_mirror_plan.add_argument(
+        "--out", metavar="DIR", required=True,
+        help="計画の出力先（approval.csv / plan.md / plan.json。--src / --dst の外側）",
+    )
+    p_mirror_plan.add_argument(
+        "--top", metavar="NAME", default=None,
+        help="直下フォルダ名で絞る（例: 'kanazawa Vlog'。直下ファイルは '(root)'）",
+    )
+    p_mirror_plan.add_argument(
+        "--limit-files", type=int, default=None, metavar="N",
+        help="計画に載せる最大ファイル数",
+    )
+    p_mirror_plan.add_argument(
+        "--limit-bytes", type=int, default=None, metavar="BYTES",
+        help="計画に載せる最大バイト数",
+    )
+
+    p_mirror_apply = mirror_sub.add_parser(
+        "apply",
+        help="承認 CSV の equal ファイルを直前再検証して削除（既定はドライラン）",
+        description=(
+            "承認 CSV に列挙されたパスだけを対象に、削除直前に size / mtime / "
+            "D側 SHA-256 / G側の存在を再確認します。\n"
+            "1 つでも崩れていればそのファイルは削除せず skip し、理由を JSONL に残します。\n"
+            "G: / J: へは書き込みません。--apply が無ければ 1 件も削除しません。"
+        ),
+        epilog=(
+            "終了コード:\n"
+            "  0 = 削除なし / すべて削除成功\n"
+            "  2 = ドライランで削除予定あり（何も削除していません）\n"
+            "  1 = skip または失敗あり / エラー\n"
+        ),
+    )
+    p_mirror_apply.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
+    p_mirror_apply.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+    p_mirror_apply.add_argument(
+        "--db", metavar="PATH", required=True, help="mirror index が作った SQLite"
+    )
+    p_mirror_apply.add_argument(
+        "--approval", metavar="CSV", required=True,
+        help="承認 CSV（mirror plan の approval.csv をそのまま使える）",
+    )
+    p_mirror_apply.add_argument(
+        "--apply", action="store_true",
+        help="実際に削除する。無ければドライラン（件数・容量だけ）",
+    )
+    p_mirror_apply.add_argument(
+        "--max-files", type=int, default=mirror_apply_mod.DEFAULT_MAX_FILES, metavar="N",
+        help=f"1回に削除する上限ファイル数（既定 {mirror_apply_mod.DEFAULT_MAX_FILES}）",
+    )
+    p_mirror_apply.add_argument(
+        "--max-bytes", type=int, default=mirror_apply_mod.DEFAULT_MAX_BYTES, metavar="BYTES",
+        help=f"1回に削除する上限バイト数（既定 {mirror_apply_mod.DEFAULT_MAX_BYTES}）",
+    )
+    p_mirror_apply.add_argument(
+        "--prune-empty", action="store_true",
+        help="削除後に空ディレクトリを下から消す（D 直下の第1階層は残す）",
+    )
+    p_mirror_apply.add_argument(
+        "--log", metavar="PATH", default=None,
+        help="JSONL ログの追記先（既定 <db と同じフォルダ>/mirror-apply-<時刻>.jsonl）",
+    )
+    p_mirror_apply.add_argument(
+        "--rehash-dst", action="store_true",
+        help="G 側も SHA-256 を再計算して照合する（既定は size 一致のみ）",
+    )
+
+    p_mirror_restore = mirror_sub.add_parser(
+        "restore-plan",
+        help="削除ログから復元一覧と robocopy 例を作る（削除はしない）",
+    )
+    p_mirror_restore.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
+    p_mirror_restore.add_argument("--json", action="store_true", help="JSON のみを stdout に出力")
+    p_mirror_restore.add_argument(
+        "--db", metavar="PATH", required=True, help="mirror index が作った SQLite"
+    )
+    p_mirror_restore.add_argument(
+        "--log", metavar="PATH", required=True, help="mirror apply が書いた JSONL"
+    )
+    p_mirror_restore.add_argument(
+        "--out", metavar="PATH", required=True,
+        help=".md / .csv のファイル、または出力ディレクトリ",
+    )
+
     p_webui = sub.add_parser("webui", help="従来のローカル Web UI（127.0.0.1 のみ）を起動")
     p_webui.add_argument("--config", metavar="PATH", help="設定 JSON の絶対パス")
     p_webui.add_argument("--host", default=None, help="127.0.0.1 / localhost / ::1 のみ")
@@ -1056,6 +1428,84 @@ def main(argv: list[str] | None = None) -> int:
                 _print_dedup(data)
             return EXIT_DIFF if data["summary"]["candidate_files"] else EXIT_OK
 
+        if args.command == "mirror":
+            if args.mirror_mode == "index":
+                options = mirror_mod.MirrorOptions(
+                    workers=args.workers,
+                    resume=args.resume,
+                    max_seconds=args.max_seconds,
+                    progress_path=args.progress,
+                )
+                data = mirror_mod.index_mirror(
+                    args.src,
+                    args.dst,
+                    args.db,
+                    options=options,
+                    excluded_drives=config.excluded_drives,
+                    echo=None if args.json else print,
+                )
+                if args.json:
+                    _emit_json(data)
+                else:
+                    _print_mirror_index(data)
+                return EXIT_OK if data["completed"] else EXIT_DIFF
+            if args.mirror_mode == "report":
+                data = mirror_mod.report_mirror(
+                    args.db,
+                    args.out,
+                    top=args.top,
+                    excluded_drives=config.excluded_drives,
+                )
+                if args.json:
+                    _emit_json(data)
+                else:
+                    _print_mirror_report(data)
+                return EXIT_DIFF if data["summary"]["deletable_files"] else EXIT_OK
+            if args.mirror_mode == "plan":
+                data = mirror_apply_mod.plan_mirror(
+                    args.db,
+                    args.out,
+                    top=args.top,
+                    limit_files=args.limit_files,
+                    limit_bytes=args.limit_bytes,
+                    excluded_drives=config.excluded_drives,
+                )
+                if args.json:
+                    _emit_json(data)
+                else:
+                    _print_mirror_plan(data)
+                return EXIT_DIFF if data["summary"]["files"] else EXIT_OK
+            if args.mirror_mode == "apply":
+                data = mirror_apply_mod.apply_mirror(
+                    args.db,
+                    args.approval,
+                    apply=args.apply,
+                    max_files=args.max_files,
+                    max_bytes=args.max_bytes,
+                    prune_empty=args.prune_empty,
+                    log_path=args.log,
+                    rehash_dst=args.rehash_dst,
+                    excluded_drives=config.excluded_drives,
+                )
+                if args.json:
+                    _emit_json(data)
+                else:
+                    _print_mirror_apply(data)
+                return int(data.get("exit_code", EXIT_ERROR))
+            if args.mirror_mode == "restore-plan":
+                data = mirror_apply_mod.restore_plan(
+                    args.db,
+                    args.log,
+                    args.out,
+                    excluded_drives=config.excluded_drives,
+                )
+                if args.json:
+                    _emit_json(data)
+                else:
+                    _print_mirror_restore(data)
+                return EXIT_OK
+            parser.error(f"unknown mirror mode: {args.mirror_mode}")
+
         if args.command == "ui":
             from .desktop_ui import launch
 
@@ -1087,6 +1537,8 @@ def main(argv: list[str] | None = None) -> int:
         DeleteError,
         InventoryError,
         HistoryError,
+        MirrorError,
+        MirrorApplyError,
         ValueError,
     ) as exc:
         return _handle_error(args, str(exc))

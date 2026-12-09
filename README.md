@@ -16,9 +16,13 @@
 - メタデータ振り分け: `sort plan`（Exif/コンテナ/ファイル名から撮影日・カメラ別の案。
   **移動はしない**）
 - 常駐用の事前記録と軽量履歴: `inventory` / `history`（起動時の再スキャン不要）
+- ミラー照合: `mirror index` / `mirror report`（D/G の同一内容コピーを SHA-256 で
+  確認し、削除候補を一覧化。読み取り専用）
+- 承認付き削除: `mirror plan` / `mirror apply` / `mirror restore-plan`（承認 CSV と
+  削除直前の再検証が必須。実データ実行はオーケストレーターの承認後）
 
 ```
-backupkit 1.3.0 / 1017
+backupkit 1.5.0 / 1017
 ```
 
 「1017」は OpenCode-Go / DeepSeek V4.1 Flash 1017 系列の作業識別子です。マニフェストと UI に記録されます。
@@ -350,10 +354,19 @@ python -m unittest discover -s tests -v
   （`tests/test_delete.py`）: 承認なし拒否・KEEP 混入拒否・再ハッシュ不一致の見送り・
   上限停止・直接削除は TEMP フィクスチャのみ・削除ログ・`--dry-run` が
   `os.remove` を呼ばないこと
+- `IndexClassificationTests` / `ResumeTests` / `ReportTests` / `CliTests` /
+  `SafetyGuardTests`（`tests/test_mirror.py`）: 内容一致・サイズ差・1 バイト差・
+  ゼロ埋め・missing・大小文字差・読めないファイル・再解析ポイント・hardlink フラグ・
+  中断からの `--resume` 同一結果・集計の手計算一致・削除経路が無いことの静的検査
+- `ApplyVerificationTests` / `DryRunAndLimitTests` / `PruneEmptyTests` /
+  `RestorePlanTests` / `PlanTests` / `CliTests` / `SafetyGuardTests`
+  （`tests/test_mirror_apply.py`）: 承認 CSV 外の不削除・equal のみ削除・
+  内容/mtime 変更の skip・ドライラン無削除・上限打ち切り・JSONL ログ・
+  `--prune-empty` の第1階層保持・restore-plan 全件列挙・削除は apply モジュールのみ
 
 実コピーのテストは `backupkit\.tmp\` 配下だけで行い、`J:` / `E:` へはコピーしません。
-重複検出・提案・削除・振り分け・インベントリのテストは OS の TEMP 配下
-（`tempfile.mkdtemp()`）だけで行い、J:/E: の実データは削除・変更しません。
+重複検出・提案・削除・振り分け・インベントリ・ミラー照合のテストは OS の TEMP 配下
+（`tempfile.mkdtemp()`）だけで行い、J:/E:/D:/G: の実データは削除・変更しません。
 
 ---
 
@@ -390,6 +403,8 @@ backupkit/
 │  ├─ media.py        Exif/コンテナ/ファイル名による撮影日・カメラ推定と振り分け案
 │  ├─ inventory.py    常駐用の事前記録（状態ディレクトリ・トリガー・鮮度）
 │  ├─ history.py      軽量な変更履歴（追記 JSONL + O(1) 状態）
+│  ├─ mirror.py       D/G のミラー照合（SHA-256・SQLite・中断再開・レポート。読み取り専用）
+│  ├─ mirror_apply.py 承認 CSV 付き削除・直前再検証・JSONL ログ・復元計画
 │  ├─ planner.py      ソース解決・安全検査・plan・robocopy 実行
 │  ├─ service.py      CLI と UI の共通処理
 │  ├─ cli.py          backupctl
@@ -402,6 +417,8 @@ backupkit/
 │  ├─ jscan-findings.md      J:\ 重複調査の読み取り整理
 │  ├─ metadata-sort.md       撮影日・カメラ別の振り分け設計
 │  ├─ resident-inventory.md  常駐インベントリ・NAS 定期検出・履歴の設計
+│  ├─ mirror-verify.md       ミラー照合（読み取り専用）の設計・安全・出力
+│  ├─ mirror-delete.md       承認付き削除（plan/apply/restore-plan）の安全設計
 │  └─ dedup-report.md        1.1.0 時点の実装報告
 ├─ tests/test_core.py
 ├─ tests/test_dedup.py
@@ -409,6 +426,8 @@ backupkit/
 ├─ tests/test_delete.py
 ├─ tests/test_media.py
 ├─ tests/test_inventory.py
+├─ tests/test_mirror.py
+├─ tests/test_mirror_apply.py
 ├─ tests/test_desktop_ui.py
 ├─ config.json
 ├─ backupctl.cmd
@@ -619,6 +638,83 @@ python -m backupkit history state
 - 変更履歴は追記 JSONL（`history/changes.jsonl`）＋ O(1) 状態（`history/state.json`）
 - 常駐デーモン本体・fs 監視・履歴ローテーションは未実装（設計のみ）
 - 詳細: [`docs/resident-inventory.md`](docs/resident-inventory.md)
+
+---
+
+## 18. ミラー照合（`mirror index` / `mirror report`）
+
+「D 側ファイルのうち、G 側に同一内容のコピーが存在すると SHA-256 で確認できた
+もの」だけを削除候補として一覧化します。この 2 コマンドは読み取り専用で、
+DB・進捗・レポートは走査対象の外側にだけ書きます。削除は第 2 フェーズの
+`mirror apply`（承認 CSV 必須）だけが行います。
+
+```powershell
+# 1) 走査とハッシュ照合（中断しても --resume で再開できる）
+python -m backupkit mirror index `
+  --src "D:\Projects" --dst "G:\2ndSSD_Backup\Projects" `
+  --db "E:\CodexCache\Temp\dspace\mirror.sqlite3" `
+  --progress "E:\CodexCache\Temp\dspace\progress.jsonl" --resume
+
+# 2) Markdown / CSV / JSON を生成（DB は読み取り専用で開く）
+python -m backupkit mirror report `
+  --db "E:\CodexCache\Temp\dspace\mirror.sqlite3" `
+  --out "E:\CodexCache\Temp\dspace\report"
+```
+
+- 対応付け: 相対パスの大小文字無視。dst に無い → `missing`、file/dir の種別
+  不一致 → `kind_mismatch`、サイズ不一致 → `size_diff`（ハッシュしない）
+- サイズ一致の組だけ両側フル SHA-256（4 MiB `readinto`、スレッド並列、既定 4）→
+  `equal` / `hash_diff`
+- 読めない・stat 失敗・照合中のサイズ変化 → `error`（削除候補にしない）
+- 再解析ポイント / ジャンクションは辿らず `reparse` として keep
+- D 側 `st_nlink > 1` は hardlink フラグ（削除しても容量が空かない場合がある）
+- SQLite は `--resume` でハッシュ済みの組を再利用（サイズと mtime が一致する組だけ）
+- レポート: `mirror-report.md` / `mirror-files.csv` / `mirror-deletable.csv` /
+  `mirror-hash-diff.csv` / `mirror-error.csv` / `mirror-plan.json`。
+  `hash_diff` と `error` は必ず独立した一覧で出力
+- 終了コード: index 0=完了 / 2=途中（--resume で再開）/ 1=エラー。
+  report 0=候補なし / 2=候補あり / 1=エラー
+- テスト: `tests/test_mirror.py`（TEMP 配下のみ。一致・サイズ差・1 バイト差・
+  ゼロ埋め・missing・大小文字差・読めない・再開・集計の手計算一致）
+
+---
+
+## 19. 承認付き削除（`mirror plan` / `mirror apply` / `mirror restore-plan`）
+
+`mirror index` が内容一致を証明したファイルだけを、**承認 CSV に列挙された
+ものに限って**削除します。実装は `backupkit/mirror_apply.py` に分離し、
+読み取り専用の `mirror.py` には削除系の呼び出しを置いていません。
+
+```powershell
+# 1) 削除計画（承認 CSV と Markdown/JSON。何も削除しない）
+python -m backupkit mirror plan --db "E:\...\mirror.sqlite3" --out "E:\...\plan"
+
+# 2) ドライラン（--apply を付けない限り 1 件も削除しない）
+python -m backupkit mirror apply --db "E:\...\mirror.sqlite3" `
+  --approval "E:\...\plan\approval.csv"
+
+# 3) 承認後のみ実行（1 ファイルずつ再検証して os.remove）
+python -m backupkit mirror apply --db "E:\...\mirror.sqlite3" `
+  --approval "E:\...\plan\approval.csv" --apply `
+  --log "E:\...\apply.jsonl" --max-files 5000 --max-bytes 107374182400
+
+# 4) 復元一覧と robocopy 例（削除はしない）
+python -m backupkit mirror restore-plan --db "E:\...\mirror.sqlite3" `
+  --log "E:\...\apply.jsonl" --out "E:\...\restore"
+```
+
+- 削除直前の再検証: 通常ファイル / 再解析ポイントでない / size / mtime（±2 秒）/
+  D 側 SHA-256 再計算 / G 側の存在と size（`--rehash-dst` で G 側も再ハッシュ）
+- 承認 CSV に無いパス、DB に無いパス、`status` が `equal` でないパス、`src` の外を
+  指すパスは削除しません
+- 1 ファイル 1 行の JSONL（`result=deleted/skipped`、理由付き）を追記。
+  Ctrl+C でも追記済みの行は残ります
+- `--max-files`（既定 5,000）/ `--max-bytes`（既定 100 GiB）は承認順の先頭から
+  数えて上限で停止し、残りは次回に回します
+- `--prune-empty` は空ディレクトリを下から消します（D 直下の第 1 階層は保持）
+- G: / J: へは書き込みません。ログ・サマリは `src` / `dst` の外側にだけ書きます
+- 終了コード: apply 0=削除なし/全成功 / 2=ドライランで削除予定あり / 1=skip または失敗
+- 詳細: [`docs/mirror-delete.md`](docs/mirror-delete.md)
 
 ---
 
